@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { GROUPS, LAYOUTS, MARKETS, THEMES, tradeUrl } from './markets.js';
+import RadarView from './Radar.jsx';
 import {
   addWatchCoin,
   getState,
@@ -729,7 +730,7 @@ export default function App() {
   const st = getState();
 
   const [theme, setTheme] = useState(() => readPref('mt-theme', 'terminal'));
-  const [layout, setLayout] = useState(() => readPref('mt-layout', 'table'));
+  const [layout, setLayout] = useState(() => readPref('mt-layout', 'radar'));
   const [wideMode, setWideMode] = useState(() => readPref('mt-wide', '1') === '1');
   const [grid, setGrid] = useState(() => readPref('mt-grid', '1') !== '0');
   const [filter, setFilter] = useState('');
@@ -931,7 +932,9 @@ export default function App() {
       </header>
 
       <div className="scroll">
-        {!st.ready && st.status !== 'error' ? <p className="loading">Canlı piyasa verileri yükleniyor...</p> : null}
+        {layout === 'radar' ? <RadarView q={filter} /> : null}
+
+        {layout !== 'radar' && !st.ready && st.status !== 'error' ? <p className="loading">Canlı piyasa verileri yükleniyor...</p> : null}
 
         {st.ready && layout === 'table' ? (
           <table className={`${grid ? 'grid' : ''} ${wideMode ? 'has-super' : ''}`}>

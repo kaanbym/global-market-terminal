@@ -1,0 +1,1387 @@
+// Pozisyon & Momentum Radarı — sunucu tarafı sinyal motoru
+// Veri: Hyperliquid public WS (activeAssetCtx + trades + l2Book) + REST (candleSnapshot, fundingHistory, metaAndAssetCtxs)
+// Çıktı: piyasa başına 5/15/60 dk pozisyon rejimi, taker akışı (CVD), defter dengesi, basis z, crowding,
+//        squeeze/tasfiye riski, 15/60 dk yön eğilimi, alarm akışı ve ileri-getiri doğrulaması.
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+const HL_INFO = 'https://api.hyperliquid.xyz/info';
+const HL_WS = 'wss://api.hyperliquid.xyz/ws';
+
+const SAMPLE_MS = 5_000; // ctx örnekleme aralığı
+const KEEP_MS = 6 * 3600_000; // bellekte tutulan geçmiş
+const MINUTE_KEEP_MS = 3 * 3600_000; // dakikalık taker hacim kovaları
+const PERSIST_MS = 60_000;
+const LOOKUP_TOL_MS = 90_000; // "W dk önce" değeri için tolerans
+const BOOK_BAND = 0.003; // defter dengesi: mid ±%0.3
+const WINDOWS = [5, 15, 60];
+
+export const RADAR_MARKETS = [
+  { id: 'xyz100', coin: 'xyz:XYZ100', ticker: 'XYZ100', name: 'Nasdaq 100 (XYZ)', group: 'tech' },
+  { id: 'sp500', coin: 'xyz:SP500', ticker: 'SP500', name: 'S&P 500', group: 'tech' },
+  { id: 'aapl', coin: 'xyz:AAPL', ticker: 'AAPL', name: 'Apple', group: 'tech' },
+  { id: 'tsla', coin: 'xyz:TSLA', ticker: 'TSLA', name: 'Tesla', group: 'tech' },
+  { id: 'amzn', coin: 'xyz:AMZN', ticker: 'AMZN', name: 'Amazon', group: 'tech' },
+  { id: 'meta', coin: 'xyz:META', ticker: 'META', name: 'Meta', group: 'tech' },
+  { id: 'googl', coin: 'xyz:GOOGL', ticker: 'GOOGL', name: 'Alphabet', group: 'tech' },
+  { id: 'nflx', coin: 'xyz:NFLX', ticker: 'NFLX', name: 'Netflix', group: 'tech' },
+  { id: 'amd', coin: 'xyz:AMD', ticker: 'AMD', name: 'AMD', group: 'tech' },
+  { id: 'mu', coin: 'xyz:MU', ticker: 'MU', name: 'Micron', group: 'tech' },
+  { id: 'spcx', coin: 'xyz:SPCX', ticker: 'SPCX', name: 'SpaceX', group: 'tech' },
+  { id: 'ant', coin: 'xyz:ANT', ticker: 'ANT', name: 'Anthropic', group: 'tech' },
+  { id: 'oai', coin: 'io:OAI', ticker: 'OAI', name: 'OpenAI', group: 'tech' },
+  { id: 'nvda', coin: 'xyz:NVDA', ticker: 'NVDA', name: 'Nvidia', group: 'tech' },
+  { id: 'intc', coin: 'xyz:INTC', ticker: 'INTC', name: 'Intel', group: 'tech' },
+  { id: 'asml', coin: 'xyz:ASML', ticker: 'ASML', name: 'ASML', group: 'tech' },
+  { id: 'pltr', coin: 'xyz:PLTR', ticker: 'PLTR', name: 'Palantir', group: 'tech' },
+  { id: 'crwd', coin: 'xyz:CRWD', ticker: 'CRWD', name: 'CrowdStrike', group: 'tech' },
+  { id: 'msft', coin: 'xyz:MSFT', ticker: 'MSFT', name: 'Microsoft', group: 'tech' },
+  { id: 'qcom', coin: 'xyz:QCOM', ticker: 'QCOM', name: 'Qualcomm', group: 'tech' },
+  { id: 'gold', coin: 'xyz:GOLD', ticker: 'GOLD', name: 'Gold', group: 'macro' },
+  { id: 'brent', coin: 'xyz:BRENTOIL', ticker: 'BRENT', name: 'Brent Oil', group: 'macro' },
+  { id: 'eur', coin: 'xyz:EUR', ticker: 'EURUSD', name: 'EUR / USD', group: 'macro' },
+  { id: 'gbp', coin: 'xyz:GBP', ticker: 'GBPUSD', name: 'GBP / USD', group: 'macro' },
+  { id: 'jpy', coin: 'xyz:JPY', ticker: 'USDJPY', name: 'USD / JPY', group: 'macro' },
+  { id: 'btc', coin: 'BTC', ticker: 'BTCUSD', name: 'Bitcoin', group: 'macro' },
+  { id: 'eth', coin: 'ETH', ticker: 'ETHUSD', name: 'Ethereum', group: 'macro' },
+];
+
+export const RADAR_GROUPS = [
+  { id: 'tech', title: 'US Tech, AI & Indices' },
+  { id: 'macro', title: 'Macro, FX & Crypto' },
+];
+
+export const REGIMES = {
+  LONG_BUILD: { label: 'LONG KURULUYOR', dir: 1, tone: 'up' },
+  SHORT_BUILD: { label: 'SHORT KURULUYOR', dir: -1, tone: 'down' },
+  SHORT_COVER: { label: 'SHORT KAPANIYOR', dir: 0.6, tone: 'up2' },
+  LONG_UNWIND: { label: 'LONG ÇÖZÜLÜYOR', dir: -0.6, tone: 'down2' },
+  ACCUM: { label: 'POZİSYON BİRİKİYOR', dir: 0, tone: 'warn' },
+  DELEV: { label: 'POZİSYON AZALIYOR', dir: 0, tone: 'flat' },
+  DRIFT_UP: { label: "OI'SIZ YÜKSELİŞ", dir: 0.3, tone: 'up3' },
+  DRIFT_DOWN: { label: "OI'SIZ DÜŞÜŞ", dir: -0.3, tone: 'down3' },
+  NEUTRAL: { label: 'NÖTR / YATAY', dir: 0, tone: 'flat' },
+  WARM: { label: 'ISINIYOR', dir: 0, tone: 'dim' },
+};
+
+// ───────────────────────── yardımcılar ─────────────────────────
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const fin = (x) => typeof x === 'number' && Number.isFinite(x);
+const num = (x) => {
+  if (x == null) return null;
+  const n = Number(x);
+  return Number.isFinite(n) ? n : null;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const tanh = Math.tanh;
+const round = (x, d = 0) => (fin(x) ? Math.round(x * 10 ** d) / 10 ** d : null);
+const sgn = (x) => (x > 0 ? 1 : x < 0 ? -1 : 0);
+
+function std(arr) {
+  if (arr.length < 2) return null;
+  const m = arr.reduce((a, b) => a + b, 0) / arr.length;
+  const v = arr.reduce((a, b) => a + (b - m) ** 2, 0) / (arr.length - 1);
+  return Math.sqrt(v);
+}
+function median(arr) {
+  if (!arr.length) return null;
+  const s = [...arr].sort((a, b) => a - b);
+  const k = s.length >> 1;
+  return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2;
+}
+function idxAtOrBefore(arr, t) {
+  let lo = 0;
+  let hi = arr.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid].t <= t) {
+      ans = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return ans;
+}
+function valueAt(arr, key, t, tol = LOOKUP_TOL_MS) {
+  let i = idxAtOrBefore(arr, t);
+  while (i >= 0 && arr[i].t >= t - tol) {
+    const v = arr[i][key];
+    if (fin(v)) return v;
+    i -= 1;
+  }
+  return null;
+}
+
+async function hlInfo(body, timeout = 12_000) {
+  const res = await fetch(HL_INFO, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
+  });
+  if (!res.ok) throw new Error(`HL ${body.type} HTTP ${res.status}`);
+  return res.json();
+}
+
+// HL faiz bileşeni (funding tabanı): ana dex 0.00125%/s, HIP-3 dex'leri gözlemlenen 0.000625%/s
+function baseFunding(coin) {
+  return coin.includes(':') ? 0.00000625 : 0.0000125;
+}
+
+// ───────────────────────── motor ─────────────────────────
+export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = null, getSpot = null, log = console } = {}) {
+  const FILE = dataDir ? path.join(dataDir, 'radar.json') : null;
+  const startedAt = Date.now();
+  const byId = new Map();
+  const byCoin = new Map();
+  for (const spec of markets) {
+    const m = {
+      spec,
+      ctx: null,
+      ctxAt: 0,
+      cumBuy: 0,
+      cumSell: 0,
+      tradeStart: Date.now(),
+      tids: new Set(),
+      tidQ: [],
+      minute: new Map(), // minuteTs -> { b, s }
+      book: null,
+      imbEma: null,
+      imbAt: 0,
+      samples: [],
+      candles: [],
+      fund24: null,
+      sig: null,
+      reg15: { code: null, n: 0, announced: null },
+      lastFundSign: 0,
+      cool: {},
+      analysis: null,
+    };
+    byId.set(spec.id, m);
+    byCoin.set(spec.coin, m);
+  }
+
+  let events = [];
+  let preds = [];
+  let outcomes = [];
+  let ws = null;
+  let wsStatus = 'connecting';
+  let lastMsgAt = 0;
+  let backoff = 1000;
+  let snapshotCache = { at: 0, payload: null };
+  let lastMinuteCheck = 0;
+
+  // ── kalıcılık ──
+  function load() {
+    if (!FILE || !fs.existsSync(FILE)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(FILE, 'utf8'));
+      const now = Date.now();
+      for (const [id, d] of Object.entries(raw.markets || {})) {
+        const m = byId.get(id);
+        if (!m) continue;
+        m.samples = (d.samples || []).filter((s) => s.t >= now - KEEP_MS);
+        m.cumBuy = d.cumBuy || 0;
+        m.cumSell = d.cumSell || 0;
+        for (const [k, v] of d.minute || []) if (Number(k) >= now - MINUTE_KEEP_MS) m.minute.set(Number(k), v);
+        m.fund24 = d.fund24 ?? null;
+      }
+      events = (raw.events || []).filter((e) => e.t >= now - 24 * 3600_000);
+      preds = (raw.preds || []).filter((p) => p.t >= now - 2 * 3600_000);
+      outcomes = (raw.outcomes || []).filter((o) => o.t >= now - 24 * 3600_000);
+      log.log(`[radar] geçmiş yüklendi (${Object.keys(raw.markets || {}).length} piyasa)`);
+    } catch (err) {
+      log.error('[radar] yükleme hatası:', err.message);
+    }
+  }
+
+  function persist() {
+    if (!FILE) return;
+    try {
+      const out = { savedAt: Date.now(), markets: {}, events: events.slice(0, 300), preds, outcomes };
+      for (const [id, m] of byId) {
+        // 15 sn çözünürlüğe incelt
+        const thin = [];
+        let lastT = 0;
+        for (const s of m.samples) {
+          if (s.t - lastT >= 14_000) {
+            thin.push(s);
+            lastT = s.t;
+          }
+        }
+        out.markets[id] = {
+          samples: thin,
+          cumBuy: m.cumBuy,
+          cumSell: m.cumSell,
+          minute: [...m.minute.entries()],
+          fund24: m.fund24,
+        };
+      }
+      const tmp = `${FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(out));
+      fs.renameSync(tmp, FILE);
+    } catch (err) {
+      log.error('[radar] kayıt hatası:', err.message);
+    }
+  }
+
+  // ── veri uygulama ──
+  function applyCtx(m, ctx) {
+    const mark = num(ctx.markPx);
+    if (mark == null) return;
+    m.ctx = {
+      mark,
+      oracle: num(ctx.oraclePx),
+      mid: num(ctx.midPx),
+      funding: num(ctx.funding),
+      oi: num(ctx.openInterest),
+      premium: num(ctx.premium),
+      impBid: num(ctx.impactPxs?.[0]),
+      impAsk: num(ctx.impactPxs?.[1]),
+      vol24: num(ctx.dayNtlVlm),
+      prevDay: num(ctx.prevDayPx),
+    };
+    m.ctxAt = Date.now();
+  }
+
+  function applyTrades(m, list) {
+    for (const tr of list) {
+      const tid = tr.tid;
+      if (tid != null) {
+        if (m.tids.has(tid)) continue;
+        m.tids.add(tid);
+        m.tidQ.push(tid);
+        if (m.tidQ.length > 5000) m.tids.delete(m.tidQ.shift());
+      }
+      const time = Number(tr.time);
+      // abonelik anlık görüntüsündeki eski işlemler (motor başlamadan önce) sayılmaz
+      if (!Number.isFinite(time) || time < m.tradeStart - 1000) continue;
+      const px = num(tr.px);
+      const sz = num(tr.sz);
+      if (px == null || sz == null) continue;
+      const usd = px * sz;
+      const key = Math.floor(time / 60_000) * 60_000;
+      const b = m.minute.get(key) || { b: 0, s: 0, n: 0 };
+      b.n = (b.n || 0) + 1;
+      if (tr.side === 'B') {
+        m.cumBuy += usd;
+        b.b += usd;
+      } else {
+        m.cumSell += usd;
+        b.s += usd;
+      }
+      m.minute.set(key, b);
+    }
+  }
+
+  function applyBook(m, data) {
+    const bids = data?.levels?.[0];
+    const asks = data?.levels?.[1];
+    if (!Array.isArray(bids) || !Array.isArray(asks) || !bids.length || !asks.length) return;
+    const bb = num(bids[0].px);
+    const ba = num(asks[0].px);
+    if (bb == null || ba == null) return;
+    const mid = (bb + ba) / 2;
+    let bUsd = 0;
+    let aUsd = 0;
+    for (const l of bids) {
+      const px = num(l.px);
+      if (px == null || px < mid * (1 - BOOK_BAND)) break;
+      bUsd += px * num(l.sz);
+    }
+    for (const l of asks) {
+      const px = num(l.px);
+      if (px == null || px > mid * (1 + BOOK_BAND)) break;
+      aUsd += px * num(l.sz);
+    }
+    const tot = bUsd + aUsd;
+    const imb = tot > 0 ? (bUsd - aUsd) / tot : 0;
+    const now = Date.now();
+    if (m.imbEma == null) m.imbEma = imb;
+    else {
+      const a = 1 - Math.exp(-(now - m.imbAt) / 20_000);
+      m.imbEma += a * (imb - m.imbEma);
+    }
+    m.imbAt = now;
+    m.book = { imb, bidUsd: bUsd, askUsd: aUsd, spreadBps: ((ba - bb) / mid) * 1e4, at: now };
+  }
+
+  // ── WebSocket ──
+  function connect() {
+    wsStatus = 'connecting';
+    let sock;
+    try {
+      sock = new WebSocket(HL_WS);
+    } catch (err) {
+      log.error('[radar] WS oluşturulamadı:', err.message);
+      setTimeout(connect, backoff);
+      backoff = Math.min(backoff * 2, 30_000);
+      return;
+    }
+    ws = sock;
+    sock.onopen = () => {
+      wsStatus = 'live';
+      backoff = 1000;
+      lastMsgAt = Date.now();
+      for (const m of byId.values()) {
+        m.tradeStart = Math.max(m.tradeStart, 0);
+        for (const type of ['activeAssetCtx', 'trades', 'l2Book']) {
+          sock.send(JSON.stringify({ method: 'subscribe', subscription: { type, coin: m.spec.coin } }));
+        }
+      }
+      log.log('[radar] Hyperliquid WS bağlı');
+    };
+    sock.onmessage = (e) => {
+      lastMsgAt = Date.now();
+      if (typeof e.data !== 'string') return;
+      let msg;
+      try {
+        msg = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      const ch = msg.channel;
+      const d = msg.data;
+      if (ch === 'activeAssetCtx') {
+        const m = byCoin.get(d?.coin);
+        if (m && d.ctx) applyCtx(m, d.ctx);
+      } else if (ch === 'trades') {
+        if (!Array.isArray(d) || !d.length) return;
+        const m = byCoin.get(d[0].coin);
+        if (m) applyTrades(m, d);
+      } else if (ch === 'l2Book') {
+        const m = byCoin.get(d?.coin);
+        if (m) applyBook(m, d);
+      }
+    };
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      wsStatus = 'reconnecting';
+      setTimeout(connect, backoff);
+      backoff = Math.min(backoff * 2, 30_000);
+    };
+    sock.onerror = () => {
+      try {
+        sock.close();
+      } catch {
+        /* ignore */
+      }
+    };
+  }
+
+  setInterval(() => {
+    if (ws && ws.readyState === 1) {
+      try {
+        ws.send(JSON.stringify({ method: 'ping' }));
+      } catch {
+        /* ignore */
+      }
+    }
+    if (ws && Date.now() - lastMsgAt > 60_000 && wsStatus === 'live') {
+      log.warn('[radar] WS sessiz, yeniden bağlanılıyor');
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }, 30_000);
+
+  // ── REST: ctx yedeği, mum ısıtması, funding geçmişi ──
+  async function refreshCtxRest() {
+    for (const dex of ['', 'xyz', 'io']) {
+      try {
+        const [meta, ctxs] = await hlInfo({ type: 'metaAndAssetCtxs', dex });
+        meta?.universe?.forEach((u, i) => {
+          const m = byCoin.get(u?.name);
+          if (m && ctxs[i] && Date.now() - m.ctxAt > 20_000) applyCtx(m, ctxs[i]);
+        });
+      } catch (err) {
+        log.error(`[radar] ctx REST (${dex || 'main'}):`, err.message);
+      }
+    }
+  }
+
+  async function warmCandles() {
+    const end = Date.now();
+    const start = end - KEEP_MS;
+    for (const m of byId.values()) {
+      try {
+        const rows = await hlInfo({ type: 'candleSnapshot', req: { coin: m.spec.coin, interval: '1m', startTime: start, endTime: end } });
+        if (Array.isArray(rows)) {
+          // kapanış zamanı = açılış + 60 sn
+          m.candles = rows.map((r) => ({ t: Number(r.t) + 60_000, c: num(r.c) })).filter((r) => fin(r.c));
+        }
+      } catch (err) {
+        log.error(`[radar] mum ${m.spec.coin}:`, err.message);
+      }
+      await sleep(120);
+    }
+    seedFromSnapshots();
+  }
+
+  async function refreshFunding() {
+    const startTime = Date.now() - 24 * 3600_000;
+    for (const m of byId.values()) {
+      try {
+        const rows = await hlInfo({ type: 'fundingHistory', coin: m.spec.coin, startTime });
+        const rates = (rows || []).map((r) => num(r.fundingRate)).filter(fin);
+        if (rates.length) m.fund24 = rates.reduce((a, b) => a + b, 0) / rates.length;
+      } catch (err) {
+        log.error(`[radar] funding ${m.spec.coin}:`, err.message);
+      }
+      await sleep(120);
+    }
+  }
+
+  // Sunucunun mevcut 60 sn OI snapshot geçmişiyle (USD) OI pencerelerini anında doldur
+  function seedFromSnapshots() {
+    if (typeof seedSnapshots !== 'function') return;
+    let hist;
+    try {
+      hist = seedSnapshots();
+    } catch {
+      return;
+    }
+    if (!hist) return;
+    for (const [id, arr] of Object.entries(hist)) {
+      const m = byId.get(id);
+      if (!m || !Array.isArray(arr)) continue;
+      const firstT = m.samples.length ? m.samples[0].t : Infinity;
+      const seeded = [];
+      for (const s of arr) {
+        if (!(s.t < firstT - 30_000) || !fin(s.oi)) continue;
+        const px = pxAt(m, s.t);
+        if (!fin(px)) continue;
+        seeded.push({ t: s.t, px, oi: s.oi / px, f: fin(s.f) ? s.f : null, seeded: 1 });
+      }
+      if (seeded.length) m.samples = [...seeded, ...m.samples];
+    }
+  }
+
+  // ── fiyat/OI erişimi ──
+  function pxAt(m, t) {
+    const v = valueAt(m.samples, 'px', t, 30_000);
+    if (v != null) return v;
+    const i = idxAtOrBefore(m.candles, t);
+    if (i >= 0 && t - m.candles[i].t <= 180_000) return m.candles[i].c;
+    return valueAt(m.samples, 'px', t, LOOKUP_TOL_MS);
+  }
+  const oiAt = (m, t) => valueAt(m.samples, 'oi', t);
+
+  function flowWindow(m, now, W) {
+    const from = now - W * 60_000;
+    let b = 0;
+    let s = 0;
+    let n = 0;
+    let oldest = m.tradeStart;
+    for (const [k, v] of m.minute) {
+      if (k < oldest) oldest = k;
+      if (k + 60_000 <= from) continue;
+      // kısmi kova: pencere başlangıcına düşen dakikayı oransal al
+      const frac = k < from ? (k + 60_000 - from) / 60_000 : 1;
+      b += v.b * frac;
+      s += v.s * frac;
+      n += (v.n || 1) * frac;
+    }
+    const vol = b + s;
+    const coverage = clamp((now - oldest) / (W * 60_000), 0, 1);
+    const flow = vol > 0 ? (b - s) / vol : null;
+    // az işlem / kısa geçmiş → akış sinyalini küçült (1 işlemlik %100 alış yanıltmasın)
+    const flowEff = flow != null ? flow * (n / (n + 25)) * coverage : null;
+    return { buy: b, sell: s, vol, n: Math.round(n), cvd: b - s, flow, flowEff, coverage, covered: coverage >= 0.9 };
+  }
+
+  function computeSigma(m, now) {
+    if (m.sig && now - m.sig.at < 30_000) return m.sig;
+    const pr = [];
+    const orr = [];
+    let lp = null;
+    let lo = null;
+    for (let k = 60; k >= 0; k -= 1) {
+      const t = now - k * 60_000;
+      const p = pxAt(m, t);
+      const o = oiAt(m, t);
+      if (fin(p) && fin(lp) && lp > 0) pr.push(Math.log(p / lp));
+      if (fin(o) && fin(lo) && lo > 0) orr.push(o / lo - 1);
+      lp = p;
+      lo = o;
+    }
+    const sp = pr.length >= 10 ? Math.max(std(pr), 0.00003) : null;
+    let so = orr.length >= 8 ? Math.max(std(orr), 0.0002) : null;
+    if (so == null && m.samples.length >= 2) {
+      const subSteps = [];
+      for (let i = 3; i < m.samples.length; i += 3) {
+        const s0 = m.samples[i - 3];
+        const s1 = m.samples[i];
+        const dtMin = (s1.t - s0.t) / 60_000;
+        if (fin(s0.oi) && fin(s1.oi) && s0.oi > 0 && s1.oi > 0 && dtMin >= 0.15 && dtMin <= 2.5) {
+          subSteps.push((s1.oi / s0.oi - 1) / Math.sqrt(dtMin));
+        }
+      }
+      if (subSteps.length >= 3) so = Math.max(std(subSteps) || 0, 0.00025);
+      else so = 0.00035;
+    }
+    m.sig = { p: sp, o: so, at: now, nP: pr.length, nO: orr.length };
+    return m.sig;
+  }
+
+  function basisStats(m, now) {
+    const from = now - 60 * 60_000;
+    const vals = [];
+    let i = Math.max(0, idxAtOrBefore(m.samples, from));
+    for (; i < m.samples.length; i += 3) {
+      const s = m.samples[i];
+      if (s.t < from || !fin(s.px) || !fin(s.or) || s.or <= 0) continue;
+      vals.push(((s.px - s.or) / s.or) * 1e4);
+    }
+    if (vals.length < 20) return null;
+    const mu = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const sd = Math.max(std(vals) || 0, 0.5);
+    return { mu, sd };
+  }
+
+  function classify(retZ, oiZ, flow, oiPartial = false) {
+    if (retZ == null) return { code: 'WARM', strength: 0, confirm: null };
+    if (oiZ == null) {
+      if (retZ >= 0.6) {
+        return {
+          code: 'DRIFT_UP',
+          strength: clamp(Math.abs(retZ) / 4, 0, 1),
+          confirm: flow != null ? (Math.abs(flow) > 0.05 && sgn(flow) > 0) : null,
+          partial: true,
+        };
+      }
+      if (retZ <= -0.6) {
+        return {
+          code: 'DRIFT_DOWN',
+          strength: clamp(Math.abs(retZ) / 4, 0, 1),
+          confirm: flow != null ? (Math.abs(flow) > 0.05 && sgn(flow) < 0) : null,
+          partial: true,
+        };
+      }
+      return { code: 'NEUTRAL', strength: 0, confirm: null, partial: true };
+    }
+    const P = 0.6;
+    const O = 0.6;
+    const pu = retZ >= P;
+    const pd = retZ <= -P;
+    const ou = oiZ >= O;
+    const od = oiZ <= -O;
+    let code = 'NEUTRAL';
+    if (pu && ou) code = 'LONG_BUILD';
+    else if (pd && ou) code = 'SHORT_BUILD';
+    else if (pu && od) code = 'SHORT_COVER';
+    else if (pd && od) code = 'LONG_UNWIND';
+    else if (ou) code = 'ACCUM';
+    else if (od) code = 'DELEV';
+    else if (pu) code = 'DRIFT_UP';
+    else if (pd) code = 'DRIFT_DOWN';
+    const strength = clamp(Math.hypot(retZ, oiZ) / 4, 0, 1);
+    let confirm = null;
+    if (flow != null && ['LONG_BUILD', 'SHORT_BUILD', 'SHORT_COVER', 'LONG_UNWIND', 'DRIFT_UP', 'DRIFT_DOWN'].includes(code)) {
+      confirm = Math.abs(flow) > 0.05 && sgn(flow) === sgn(retZ);
+    }
+    let hint = null;
+    if (code === 'ACCUM' && flow != null) hint = flow > 0.12 ? 'long' : flow < -0.12 ? 'short' : null;
+    return { code, strength, confirm, hint, partial: oiPartial };
+  }
+
+  function regimeDir(r, h) {
+    if (!r) return 0;
+    if (r.code === 'ACCUM') return r.hint === 'long' ? 0.4 : r.hint === 'short' ? -0.4 : 0;
+    let d = REGIMES[r.code]?.dir ?? 0;
+    if (h === 60 && (r.code === 'SHORT_COVER' || r.code === 'LONG_UNWIND')) d *= 0.5;
+    if (r.confirm === false) d *= 0.5;
+    return d === 0 ? 0 : d * Math.max(0.35, r.strength);
+  }
+
+  function biasFor(h, a) {
+    const w = a.w;
+    const avg2 = (x, y) => (x != null && y != null ? (x + y) / 2 : x ?? y);
+    const mom =
+      h === 15
+        ? avg2(w[5].retZ != null ? tanh(w[5].retZ / 2) : null, w[15].retZ != null ? tanh(w[15].retZ / 2) : null)
+        : avg2(w[15].retZ != null ? tanh(w[15].retZ / 2) : null, w[60].retZ != null ? tanh(w[60].retZ / 2) : null);
+    const flowW = h === 15 ? w[15] : w[60];
+    const flow = flowW.flowEff != null && flowW.vol > 0 ? clamp(flowW.flowEff * (h === 15 ? 2.5 : 3), -1, 1) : null;
+    const book = a.imb != null ? clamp(a.imb * 1.5, -1, 1) : null;
+    const pos = a.regime[h]?.code && a.regime[h].code !== 'WARM' ? regimeDir(a.regime[h], h) : null;
+    const crowd = a.crowd != null ? -a.crowd / 100 : null;
+    const spec =
+      h === 15
+        ? [
+            ['Momentum', 0.3, mom],
+            ['Taker Akışı', 0.25, flow],
+            ['Emir Defteri', 0.15, book],
+            ['Pozisyonlanma', 0.2, pos],
+            ['Kalabalık (ters)', 0.1, crowd],
+          ]
+        : [
+            ['Momentum', 0.25, mom],
+            ['Taker Akışı', 0.2, flow],
+            ['Emir Defteri', 0.05, book],
+            ['Pozisyonlanma', 0.25, pos],
+            ['Kalabalık (ters)', 0.25, crowd],
+          ];
+    let sw = 0;
+    let swc = 0;
+    let swa = 0;
+    const comps = [];
+    for (const [name, wt, c] of spec) {
+      if (c == null || !fin(c)) {
+        comps.push({ name, w: wt, v: null });
+        continue;
+      }
+      sw += wt;
+      swc += wt * c;
+      swa += wt * Math.abs(c);
+      comps.push({ name, w: wt, v: round(c, 2) });
+    }
+    if (sw === 0) return { score: null, label: 'VERİ YOK', conf: 0, comps };
+    const raw = swc / sw;
+    const coverage = sw;
+    const agree = swa > 0 ? Math.abs(swc) / swa : 0;
+    const score = Math.round(100 * tanh(1.8 * raw));
+    const conf = Math.round(100 * agree * coverage);
+    const label =
+      score >= 40 ? '↑ GÜÇLÜ' : score >= 15 ? '↑ ZAYIF' : score <= -40 ? '↓ GÜÇLÜ' : score <= -15 ? '↓ ZAYIF' : '→ NÖTR';
+    return { score, label, conf, comps };
+  }
+
+  function analyze(m, now) {
+    const c = m.ctx;
+    if (!c) return null;
+    const sig = computeSigma(m, now);
+    const w = {};
+    for (const W of WINDOWS) {
+      const t0 = now - W * 60_000;
+      const pxAgo = pxAt(m, t0);
+      const ret = fin(pxAgo) && pxAgo > 0 ? c.mark / pxAgo - 1 : null;
+      const retZ = ret != null && sig.p ? clamp(ret / (sig.p * Math.sqrt(W)), -8, 8) : null;
+      let oiAgo = oiAt(m, t0);
+      let oiSpanMin = W;
+      let oiPartial = false;
+      if (!fin(oiAgo) && m.samples.length >= 2) {
+        const s0 = m.samples.find((s) => fin(s.oi) && s.oi > 0);
+        if (s0) {
+          const span = (now - s0.t) / 60_000;
+          if (span >= 0.25) {
+            oiAgo = s0.oi;
+            oiSpanMin = round(span, 1);
+            oiPartial = true;
+          }
+        }
+      }
+      const oiChg = fin(oiAgo) && oiAgo > 0 && fin(c.oi) ? c.oi / oiAgo - 1 : null;
+      const oiZ = oiChg != null && sig.o ? clamp(oiChg / (sig.o * Math.sqrt(Math.max(0.4, oiSpanMin))), -8, 8) : null;
+      const fl = flowWindow(m, now, W);
+      w[W] = {
+        ret,
+        retZ: round(retZ, 2),
+        oi: oiChg,
+        oiZ: round(oiZ, 2),
+        oiSpanMin,
+        oiPartial,
+        oiUsdChg: oiChg != null ? c.oi * c.mark - oiAgo * c.mark : null,
+        cvd: fl.cvd,
+        vol: fl.vol,
+        flow: fl.flow != null ? round(fl.flow, 3) : null,
+        flowEff: fl.flowEff != null ? round(fl.flowEff, 3) : null,
+        trades: fl.n,
+        covered: fl.covered,
+      };
+    }
+    const regime = {};
+    for (const W of WINDOWS) regime[W] = classify(w[W].retZ, w[W].oiZ, w[W].flowEff, w[W].oiPartial);
+
+    // fiyatlama
+    const basisBps = fin(c.oracle) && c.oracle > 0 ? ((c.mark - c.oracle) / c.oracle) * 1e4 : null;
+    const bs = basisStats(m, now);
+    const basisZ = basisBps != null && bs ? clamp((basisBps - bs.mu) / bs.sd, -8, 8) : null;
+    const premBps = fin(c.premium) ? c.premium * 1e4 : null;
+    // crowding için 10 dk ortalama prim (anlık prim gürültülü)
+    let premAvgBps = premBps;
+    {
+      const from = now - 10 * 60_000;
+      let i = Math.max(0, idxAtOrBefore(m.samples, from));
+      let sum = 0;
+      let cnt = 0;
+      for (; i < m.samples.length; i += 1) {
+        const pm = m.samples[i].pm;
+        if (m.samples[i].t >= from && fin(pm)) {
+          sum += pm;
+          cnt += 1;
+        }
+      }
+      if (cnt >= 6) premAvgBps = (sum / cnt) * 1e4;
+    }
+
+    // likidite kayması (impact skew) ve saatlik tahmini sonraki funding
+    const bidSlip = fin(c.mid) && fin(c.impBid) && c.mid > 0 ? ((c.mid - c.impBid) / c.mid) * 1e4 : null;
+    const askSlip = fin(c.mid) && fin(c.impAsk) && c.mid > 0 ? ((c.impAsk - c.mid) / c.mid) * 1e4 : null;
+    const impactSkewBps = bidSlip != null && askSlip != null ? round(askSlip - bidSlip, 2) : null;
+
+    let avgPremDec = c.premium;
+    {
+      const hourStart = Math.floor(now / 3600_000) * 3600_000;
+      let i = Math.max(0, idxAtOrBefore(m.samples, hourStart));
+      let sum = 0;
+      let cnt = 0;
+      for (; i < m.samples.length; i += 1) {
+        const pm = m.samples[i].pm;
+        if (m.samples[i].t >= hourStart && fin(pm)) {
+          sum += pm;
+          cnt += 1;
+        }
+      }
+      if (cnt > 0) avgPremDec = sum / cnt;
+    }
+
+    let pricing = { label: 'ADİL DEĞER', tone: 'flat' };
+    if ((premBps != null && premBps >= 8) || (basisZ != null && basisZ >= 2)) {
+      pricing = { label: 'AŞIRI PRİMLİ', tone: 'up' };
+    } else if ((premBps != null && premBps >= 3) || (basisZ != null && basisZ >= 1)) {
+      pricing = { label: 'PRİMLİ', tone: 'up3' };
+    } else if ((premBps != null && premBps <= -8) || (basisZ != null && basisZ <= -2)) {
+      pricing = { label: 'AŞIRI İSKONTOLU', tone: 'down' };
+    } else if ((premBps != null && premBps <= -3) || (basisZ != null && basisZ <= -1)) {
+      pricing = { label: 'İSKONTOLU', tone: 'down3' };
+    }
+
+    // funding
+    const apr = (f) => (fin(f) ? f * 24 * 365 : null);
+    const fundApr = apr(c.funding);
+    const fund24Apr = apr(m.fund24);
+    const f15 = valueAt(m.samples, 'f', now - 15 * 60_000);
+    const fundVelApr = fin(f15) && fin(c.funding) ? apr(c.funding - f15) : null;
+    const baseApr = apr(baseFunding(m.spec.coin));
+    const base8h = baseFunding(m.spec.coin) * 8;
+    const predHourly = fin(avgPremDec) ? (avgPremDec + clamp(base8h - avgPremDec, -0.0005, 0.0005)) / 8 : null;
+    const nextFundApr = predHourly != null ? predHourly * 24 * 365 : null;
+
+    // crowding (−100 short kalabalık … +100 long kalabalık)
+    let fundComp = null;
+    if (fundApr != null) {
+      fundComp = tanh((fundApr - baseApr) / 0.2);
+      if (fund24Apr != null) fundComp = 0.6 * fundComp + 0.4 * tanh((fundApr - fund24Apr) / 0.1);
+    }
+    const premComp = premAvgBps != null ? tanh(premAvgBps / 12) : null;
+    let oiComp = null;
+    const r60 = regime[60];
+    if (w[60].oiZ != null) {
+      const k = tanh(Math.max(0, w[60].oiZ) / 3);
+      if (r60.code === 'LONG_BUILD') oiComp = k;
+      else if (r60.code === 'SHORT_BUILD') oiComp = -k;
+      else if (r60.code === 'ACCUM') oiComp = r60.hint === 'long' ? 0.5 * k : r60.hint === 'short' ? -0.5 * k : 0;
+      else oiComp = 0;
+    }
+    let crowd = null;
+    {
+      const parts = [
+        [0.4, fundComp],
+        [0.35, premComp],
+        [0.25, oiComp],
+      ].filter(([, v]) => v != null);
+      const ws = parts.reduce((a, [wt]) => a + wt, 0);
+      if (ws > 0) crowd = Math.round((100 * parts.reduce((a, [wt, v]) => a + wt * v, 0)) / ws);
+    }
+
+    // squeeze / tasfiye riski
+    let risk = { side: null, value: 0 };
+    if (crowd != null && w[15].retZ != null) {
+      const mom15 = tanh(w[15].retZ / 2);
+      const oiDrop = w[15].oiZ != null && w[15].oiZ < 0 ? Math.min(1, -w[15].oiZ / 3) : 0;
+      if (crowd > 0) {
+        const pressure = Math.max(0, -mom15) * 0.6 + (w[15].retZ < 0 ? oiDrop * 0.4 : 0);
+        risk = { side: 'long', value: Math.round(crowd * pressure) };
+      } else if (crowd < 0) {
+        const pressure = Math.max(0, mom15) * 0.6 + (w[15].retZ > 0 ? oiDrop * 0.4 : 0);
+        risk = { side: 'short', value: Math.round(-crowd * pressure) };
+      }
+    }
+
+    const imb = m.imbEma != null ? round(m.imbEma, 3) : null;
+    const a = {
+      w,
+      regime,
+      crowd,
+      imb,
+    };
+    const bias = { 15: biasFor(15, a), 60: biasFor(60, a) };
+
+    const histMin = m.samples.length ? Math.round((now - m.samples[0].t) / 60_000) : 0;
+    const out = {
+      id: m.spec.id,
+      ticker: m.spec.ticker,
+      name: m.spec.name,
+      group: m.spec.group,
+      coin: m.spec.coin,
+      px: c.mark,
+      oracle: c.oracle,
+      chg24: fin(c.prevDay) && c.prevDay > 0 ? c.mark / c.prevDay - 1 : null,
+      vol24: c.vol24,
+      oiUsd: fin(c.oi) ? c.oi * c.mark : null,
+      basisBps: round(basisBps, 2),
+      basisZ: round(basisZ, 2),
+      premBps: round(premBps, 2),
+      premAvgBps: round(premAvgBps, 2),
+      impactSkewBps,
+      pricing,
+      fundApr,
+      nextFundApr,
+      fund24Apr,
+      fundVelApr,
+      spreadBps: m.book ? round(m.book.spreadBps, 2) : null,
+      bookBidUsd: m.book?.bidUsd ?? null,
+      bookAskUsd: m.book?.askUsd ?? null,
+      imb,
+      w,
+      regime: Object.fromEntries(
+        WINDOWS.map((W) => [W, { ...regime[W], label: labelFor(regime[W]), tone: REGIMES[regime[W].code]?.tone }])
+      ),
+      crowd,
+      crowdParts: { fund: round(fundComp, 2), prem: round(premComp, 2), oi: round(oiComp, 2) },
+      risk,
+      bias,
+      histMin,
+      oiReady: w[60].oiZ != null && !w[60].oiPartial,
+      stale: now - m.ctxAt > 60_000,
+      updatedAt: m.ctxAt,
+    };
+    out.verdict = buildVerdict(out);
+    out.story = buildStory(out);
+    return out;
+  }
+
+  function buildVerdict(out) {
+    const r15 = out.regime[15];
+    const b15 = out.bias[15]?.score;
+    const f15 = out.w[15]?.flowEff;
+    const rz15 = out.w[15]?.retZ;
+    if ((out.risk.side === 'long' && out.risk.value >= 35) || (r15.code === 'LONG_UNWIND' && b15 != null && b15 <= -12)) {
+      return { code: 'UNWIND_DOWN', label: 'LONG ÇÖZÜLÜYOR → DÜŞÜŞ', tone: 'down', group: 'unwind' };
+    }
+    if ((out.risk.side === 'short' && out.risk.value >= 35) || (r15.code === 'SHORT_COVER' && b15 != null && b15 >= 12)) {
+      return { code: 'SQUEEZE_UP', label: 'SHORT ÇÖZÜLÜYOR → ÇIKIŞ', tone: 'up', group: 'unwind' };
+    }
+    if (r15.code === 'LONG_BUILD' && b15 != null && b15 >= 12) {
+      return { code: 'LONG_ACTIVE', label: "LONG'A GEÇTİ → YUKARI", tone: 'up', group: 'long' };
+    }
+    if (r15.code === 'SHORT_BUILD' && b15 != null && b15 <= -12) {
+      return { code: 'SHORT_ACTIVE', label: "SHORT'A DÖNDÜ → AŞAĞI", tone: 'down', group: 'short' };
+    }
+    if (r15.code === 'ACCUM' && ((b15 != null && b15 >= 15) || r15.hint === 'long')) {
+      return { code: 'COIL_UP', label: 'BİRİKİM → YUKARI KIRILIM', tone: 'warn', group: 'long' };
+    }
+    if (r15.code === 'ACCUM' && ((b15 != null && b15 <= -15) || r15.hint === 'short')) {
+      return { code: 'COIL_DOWN', label: 'BİRİKİM → AŞAĞI KIRILIM', tone: 'warn', group: 'short' };
+    }
+    if (rz15 != null && rz15 >= 1.0 && ((f15 != null && f15 < -0.08) || (out.crowd != null && out.crowd >= 65 && b15 != null && b15 < 15))) {
+      return { code: 'EXHAUST_TOP', label: 'YORULMA → DÜŞÜŞ RİSKİ', tone: 'down2', group: 'unwind' };
+    }
+    if (rz15 != null && rz15 <= -1.0 && ((f15 != null && f15 > 0.08) || (out.crowd != null && out.crowd <= -65 && b15 != null && b15 > -15))) {
+      return { code: 'ABSORB_BOT', label: 'ABSORPSİYON → TEPKİ', tone: 'up2', group: 'unwind' };
+    }
+    if (b15 != null && b15 >= 22) {
+      return { code: 'MOM_UP', label: 'ALICI MOMENTUM ↑', tone: 'up3', group: 'long' };
+    }
+    if (b15 != null && b15 <= -22) {
+      return { code: 'MOM_DOWN', label: 'SATICI MOMENTUM ↓', tone: 'down3', group: 'short' };
+    }
+    return { code: 'WAIT', label: 'DENGEDE / İZLE', tone: 'flat', group: 'neutral' };
+  }
+
+  function labelFor(r) {
+    if (r.code === 'WARM') return r.partial ? 'OI ISINIYOR' : 'ISINIYOR';
+    if (r.code === 'ACCUM' && r.hint === 'long') return 'LONG BİRİKİYOR';
+    if (r.code === 'ACCUM' && r.hint === 'short') return 'SHORT BİRİKİYOR';
+    return REGIMES[r.code]?.label || r.code;
+  }
+
+  const pct = (x, d = 2) => (fin(x) ? `${x >= 0 ? '+' : ''}${(x * 100).toFixed(d)}%` : '—');
+  const usd = (x) => {
+    if (!fin(x)) return '—';
+    const a = Math.abs(x);
+    const s = x < 0 ? '-' : '+';
+    if (a >= 1e9) return `${s}$${(a / 1e9).toFixed(2)}B`;
+    if (a >= 1e6) return `${s}$${(a / 1e6).toFixed(2)}M`;
+    if (a >= 1e3) return `${s}$${(a / 1e3).toFixed(1)}K`;
+    return `${s}$${a.toFixed(0)}`;
+  };
+
+  function buildStory(a) {
+    const parts = [];
+    if (a.verdict?.label) parts.push(`[${a.verdict.label}]`);
+    if (a.pricing?.label && a.pricing.label !== 'ADİL DEĞER') parts.push(`Fiyatlama: ${a.pricing.label}`);
+    const r15 = a.regime[15];
+    const r60 = a.regime[60];
+    if (r15.code !== 'WARM') parts.push(`15dk ${r15.label} (fiyat ${pct(a.w[15].ret)}, OI ${pct(a.w[15].oi)})`);
+    else parts.push(`15dk OI geçmişi birikiyor (fiyat ${pct(a.w[15].ret)})`);
+    if (r60.code !== 'WARM') parts.push(`60dk ${r60.label} (fiyat ${pct(a.w[60].ret)}, OI ${pct(a.w[60].oi)})`);
+    const f = a.w[15].flow;
+    if (f != null && a.w[15].vol > 0) {
+      const buyShare = Math.round(((1 + f) / 2) * 100);
+      const who = f > 0.1 ? 'taker ALICI baskın' : f < -0.1 ? 'taker SATICI baskın' : 'taker akışı dengeli';
+      parts.push(`${who} (%${buyShare} alış, CVD ${usd(a.w[15].cvd)})`);
+    }
+    if (a.imb != null && Math.abs(a.imb) > 0.2) parts.push(a.imb > 0 ? 'defterde alış duvarı' : 'defterde satış duvarı');
+    if (a.crowd != null) {
+      if (a.crowd >= 40) parts.push(`long tarafı kalabalık (${a.crowd})`);
+      else if (a.crowd <= -40) parts.push(`short tarafı kalabalık (${a.crowd})`);
+    }
+    if (a.risk.value >= 30) parts.push(a.risk.side === 'long' ? `⚠ LONG TASFİYE riski %${a.risk.value}` : `⚠ SHORT SQUEEZE riski %${a.risk.value}`);
+    const b15 = a.bias[15];
+    const b60 = a.bias[60];
+    if (b15.score != null) parts.push(`→ 15dk ${b15.label} (${b15.score}, güven %${b15.conf}) · 60dk ${b60.label} (${b60.score})`);
+    return parts.join(' · ');
+  }
+
+  // ── alarmlar ──
+  function pushEvent(m, type, side, title, detail, coolMs = 180_000) {
+    const now = Date.now();
+    if (m.cool[type] && now - m.cool[type] < coolMs) return;
+    m.cool[type] = now;
+    events.unshift({ t: now, id: m.spec.id, ticker: m.spec.ticker, type, side, title, detail, px: m.ctx?.mark ?? null });
+    if (events.length > 300) events.length = 300;
+  }
+
+  function detectEvents(m, a, now) {
+    if (!a) return;
+    const w5 = a.w[5];
+    const w15 = a.w[15];
+    // tasfiye / zorunlu kapanış vekili
+    if (w5.oiZ != null && w5.retZ != null) {
+      const sharpOiDrop = w5.oiZ <= -2.5 || (w5.oi != null && w5.oi <= -0.015);
+      if (sharpOiDrop && Math.abs(w5.retZ) >= 1.5) {
+        if (w5.ret < 0)
+          pushEvent(m, 'liq', -1, 'LONG TASFİYESİ', `5dk OI ${pct(w5.oi)} (z ${w5.oiZ}), fiyat ${pct(w5.ret)}, CVD ${usd(w5.cvd)}`);
+        else pushEvent(m, 'liq', 1, 'SHORT SQUEEZE', `5dk OI ${pct(w5.oi)} (z ${w5.oiZ}), fiyat ${pct(w5.ret)}, CVD ${usd(w5.cvd)}`);
+      }
+      // agresif yeni pozisyon dalgası
+      if (w5.oiZ >= 2.5 && w5.flow != null && w5.trades >= 10) {
+        if (w5.flow > 0.2 && w5.ret > 0)
+          pushEvent(m, 'entry', 1, 'AGRESİF LONG GİRİŞİ', `5dk OI ${pct(w5.oi)}, fiyat ${pct(w5.ret)}, %${Math.round(((1 + w5.flow) / 2) * 100)} taker alış`);
+        else if (w5.flow < -0.2 && w5.ret < 0)
+          pushEvent(m, 'entry', -1, 'AGRESİF SHORT GİRİŞİ', `5dk OI ${pct(w5.oi)}, fiyat ${pct(w5.ret)}, %${Math.round(((1 - w5.flow) / 2) * 100)} taker satış`);
+      }
+    }
+    // 15dk rejim değişimi (3 ardışık örnek teyidi)
+    const r = a.regime[15];
+    const core = ['LONG_BUILD', 'SHORT_BUILD', 'SHORT_COVER', 'LONG_UNWIND'];
+    if (r.code === m.reg15.code) m.reg15.n += 1;
+    else m.reg15 = { ...m.reg15, code: r.code, n: 1 };
+    if (core.includes(r.code) && m.reg15.n >= 3 && r.strength >= 0.3 && m.reg15.announced !== r.code) {
+      m.reg15.announced = r.code;
+      const dir = REGIMES[r.code].dir > 0 ? 1 : -1;
+      pushEvent(m, `reg-${r.code}`, dir, `REJİM → ${r.label}`, `15dk fiyat ${pct(w15.ret)}, OI ${pct(w15.oi)}, akış ${w15.flow != null ? Math.round(w15.flow * 100) : '—'}`, 300_000);
+    } else if (!core.includes(r.code) && m.reg15.n >= 12) {
+      m.reg15.announced = null;
+    }
+    // funding yön değişimi
+    const fs_ = sgn(m.ctx?.funding ?? 0);
+    if (m.lastFundSign && fs_ && fs_ !== m.lastFundSign) {
+      pushEvent(m, 'fund', fs_, fs_ > 0 ? 'FUNDING POZİTİFE DÖNDÜ' : 'FUNDING NEGATİFE DÖNDÜ', `Funding APR ${pct(a.fundApr, 1)}`, 600_000);
+    }
+    if (fs_) m.lastFundSign = fs_;
+    // squeeze riski eşiği
+    if (a.risk.value >= 45) {
+      pushEvent(
+        m,
+        `risk-${a.risk.side}`,
+        a.risk.side === 'long' ? -1 : 1,
+        a.risk.side === 'long' ? 'LONG TASFİYE RİSKİ YÜKSEK' : 'SHORT SQUEEZE RİSKİ YÜKSEK',
+        `Crowding ${a.crowd}, 15dk fiyat ${pct(w15.ret)}, OI ${pct(w15.oi)} → risk %${a.risk.value}`,
+        600_000
+      );
+    }
+  }
+
+  function detectVolumeSpikes(now) {
+    const curMin = Math.floor(now / 60_000) * 60_000;
+    for (const m of byId.values()) {
+      const vols = [];
+      for (let k = 2; k <= 61; k += 1) {
+        const v = m.minute.get(curMin - k * 60_000);
+        vols.push(v ? v.b + v.s : 0);
+      }
+      const med = median(vols.filter((v) => v > 0));
+      const last = m.minute.get(curMin - 60_000);
+      if (!last || !med) continue;
+      const lv = last.b + last.s;
+      if (lv > 5 * med && lv > 50_000) {
+        const f = (last.b - last.s) / lv;
+        pushEvent(
+          m,
+          'vol',
+          sgn(f),
+          f > 0.2 ? 'HACİM PATLAMASI (ALIŞ)' : f < -0.2 ? 'HACİM PATLAMASI (SATIŞ)' : 'HACİM PATLAMASI',
+          `1dk hacim ${usd(lv).slice(1)} = medyanın ${(lv / med).toFixed(1)}×, net ${usd(last.b - last.s)}`,
+          300_000
+        );
+      }
+    }
+  }
+
+  // ── doğrulama ──
+  function recordPredictions(now) {
+    for (const m of byId.values()) {
+      const a = m.analysis;
+      if (!a || a.stale) continue;
+      preds.push({ t: now, id: m.spec.id, px: a.px, b15: a.bias[15].score, b60: a.bias[60].score });
+    }
+    for (const p of preds) {
+      const m = byId.get(p.id);
+      if (!m) continue;
+      for (const h of [15, 60]) {
+        const k = `d${h}`;
+        if (p[k] || now < p.t + h * 60_000) continue;
+        p[k] = 1;
+        const b = p[`b${h}`];
+        const fpx = pxAt(m, p.t + h * 60_000);
+        if (b == null || !fin(fpx) || !fin(p.px) || Math.abs(b) < 15) continue;
+        const fwd = fpx / p.px - 1;
+        if (fwd === 0) continue;
+        outcomes.push({ t: p.t, h, id: p.id, b, hit: sgn(b) === sgn(fwd) ? 1 : 0, edge: sgn(b) * fwd * 1e4 });
+      }
+    }
+    preds = preds.filter((p) => now - p.t < 62 * 60_000 || !p.d60);
+    preds = preds.filter((p) => now - p.t < 2 * 3600_000);
+    outcomes = outcomes.filter((o) => now - o.t < 24 * 3600_000);
+  }
+
+  function validationStats() {
+    const res = {};
+    for (const h of [15, 60]) {
+      const all = outcomes.filter((o) => o.h === h);
+      const strong = all.filter((o) => Math.abs(o.b) >= 40);
+      const agg = (arr) =>
+        arr.length
+          ? {
+              n: arr.length,
+              hit: Math.round((arr.reduce((a, o) => a + o.hit, 0) / arr.length) * 100),
+              edgeBps: round(arr.reduce((a, o) => a + o.edge, 0) / arr.length, 2),
+            }
+          : { n: 0, hit: null, edgeBps: null };
+      res[h] = { all: agg(all), strong: agg(strong) };
+    }
+    const perId = {};
+    for (const o of outcomes) {
+      const k = `${o.id}:${o.h}`;
+      const e = perId[k] || { n: 0, hits: 0 };
+      e.n += 1;
+      e.hits += o.hit;
+      perId[k] = e;
+    }
+    res.perId = Object.fromEntries(Object.entries(perId).map(([k, v]) => [k, { n: v.n, hit: Math.round((v.hits / v.n) * 100) }]));
+    return res;
+  }
+
+  // ── döngüler ──
+  function tick() {
+    const now = Date.now();
+    for (const m of byId.values()) {
+      if (!m.ctx || now - m.ctxAt > 300_000) continue;
+      const c = m.ctx;
+      m.samples.push({
+        t: now,
+        px: c.mark,
+        or: c.oracle,
+        oi: c.oi,
+        f: c.funding,
+        pm: c.premium,
+        cvd: m.cumBuy - m.cumSell,
+      });
+      while (m.samples.length && m.samples[0].t < now - KEEP_MS) m.samples.shift();
+      for (const k of m.minute.keys()) if (k < now - MINUTE_KEEP_MS) m.minute.delete(k);
+      try {
+        m.analysis = analyze(m, now);
+        detectEvents(m, m.analysis, now);
+      } catch (err) {
+        log.error(`[radar] analiz ${m.spec.id}:`, err.message);
+      }
+    }
+    const curMin = Math.floor(now / 60_000);
+    if (curMin !== lastMinuteCheck) {
+      lastMinuteCheck = curMin;
+      detectVolumeSpikes(now);
+      recordPredictions(now);
+    }
+    snapshotCache.at = 0;
+  }
+
+  function sparks(m, now) {
+    const px = [];
+    for (let k = 59; k >= 0; k -= 1) {
+      const t = now - k * 60_000;
+      px.push(round(pxAt(m, t), 6));
+    }
+    const oi = [];
+    const cvd = [];
+    let flowSpanMin = 60;
+    if (m.samples.length >= 2) {
+      const tStart = Math.max(now - 60 * 60_000, m.samples[0].t);
+      const spanMs = Math.max(10_000, now - tStart);
+      flowSpanMin = Math.max(1, Math.round(spanMs / 60_000));
+      const i0 = Math.max(0, idxAtOrBefore(m.samples, tStart));
+      const cvd0 = m.samples[i0]?.cvd ?? 0;
+      const N = Math.min(60, m.samples.length);
+      for (let k = 0; k < N; k += 1) {
+        const t = N === 1 ? now : tStart + (k / (N - 1)) * spanMs;
+        const idx = idxAtOrBefore(m.samples, t);
+        const s = idx >= 0 ? m.samples[idx] : m.samples[0];
+        const mark = m.ctx?.mark || s.px || 0;
+        oi.push(fin(s.oi) ? round(s.oi * mark, 0) : null);
+        cvd.push(Math.round((s.cvd ?? 0) - cvd0));
+      }
+    }
+    return { px, oi, cvd, flowSpanMin };
+  }
+
+  function groupSummary(rows) {
+    const out = [];
+    for (const g of RADAR_GROUPS) {
+      const rs = rows.filter((r) => r.group === g.id && !r.stale);
+      const count = (h) => {
+        const c = {};
+        for (const r of rs) {
+          const code = r.regime[h].code === 'ACCUM' && r.regime[h].hint ? `ACCUM_${r.regime[h].hint}` : r.regime[h].code;
+          c[code] = (c[code] || 0) + 1;
+        }
+        return c;
+      };
+      const avg = (f) => {
+        const v = rs.map(f).filter(fin);
+        return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : null;
+      };
+      // OI ağırlıklı net pozisyonlanma: + long tarafına, − short tarafına akış
+      let longFlow = 0;
+      let shortFlow = 0;
+      for (const r of rs) {
+        const d = REGIMES[r.regime[15].code]?.dir ?? 0;
+        const wgt = Math.log10(Math.max(10, r.oiUsd || 10));
+        if (d > 0) longFlow += d * wgt;
+        else if (d < 0) shortFlow += -d * wgt;
+      }
+      const net = longFlow + shortFlow > 0 ? Math.round(((longFlow - shortFlow) / (longFlow + shortFlow)) * 100) : 0;
+      const b15 = avg((r) => r.bias[15].score);
+      const b60 = avg((r) => r.bias[60].score);
+      const cvd15 = Math.round(rs.reduce((a, r) => a + (r.w[15]?.cvd || 0), 0));
+      const longCount = rs.filter((r) => r.verdict?.group === 'long').length;
+      const shortCount = rs.filter((r) => r.verdict?.group === 'short').length;
+      const unwindCount = rs.filter((r) => r.verdict?.group === 'unwind').length;
+      const headline =
+        net >= 35
+          ? 'PİYASA LONG TARAFINA GEÇİYOR'
+          : net <= -35
+          ? 'PİYASA SHORT TARAFINA DÖNÜYOR'
+          : b15 != null && b15 >= 20
+          ? 'YUKARI MOMENTUM'
+          : b15 != null && b15 <= -20
+          ? 'AŞAĞI MOMENTUM'
+          : 'KARARSIZ / DENGEDE';
+      out.push({
+        id: g.id,
+        title: g.title,
+        n: rs.length,
+        r15: count(15),
+        r60: count(60),
+        bias15: b15,
+        bias60: b60,
+        crowd: avg((r) => r.crowd),
+        cvd15,
+        longCount,
+        shortCount,
+        unwindCount,
+        net,
+        headline,
+      });
+    }
+    return out;
+  }
+
+  function buildCrossAssets(rows) {
+    const spot = typeof getSpot === 'function' ? getSpot()?.markets || {} : {};
+    const byRow = new Map(rows.map((r) => [r.id, r]));
+
+    // 1. Nasdaq 100: HL XYZ100 vs NDX Oracle & CME NQ1!
+    const xyz = byRow.get('xyz100');
+    const nq = spot['spot-nq1'];
+    const ndxVsOracle = xyz?.basisBps ?? null;
+    const ndxVsSpot = fin(xyz?.px) && fin(nq?.price) && nq.price > 0 ? round(((xyz.px - nq.price) / nq.price) * 1e4, 1) : null;
+    const ndxNote =
+      ndxVsSpot != null
+        ? ndxVsSpot >= 8
+          ? "HL Perp CME'ye göre primli"
+          : ndxVsSpot <= -8
+          ? "HL Perp CME'ye göre iskontolu"
+          : "HL Perp CME ile uyumlu"
+        : ndxVsOracle != null
+        ? ndxVsOracle >= 5
+          ? 'Oracle üstü primli'
+          : ndxVsOracle <= -5
+          ? 'Oracle altı iskontolu'
+          : 'Oracle ile uyumlu'
+        : 'Referans bekleniyor';
+
+    // 2. Ons Altın: HL GOLD vs Spot XAUUSD & COMEX GC=F
+    const gold = byRow.get('gold');
+    const xau = spot['spot-xau'];
+    const goldVsSpot = fin(gold?.px) && fin(xau?.price) && xau.price > 0 ? round(((gold.px - xau.price) / xau.price) * 1e4, 1) : null;
+    const goldVsUsd = fin(gold?.px) && fin(xau?.price) ? round(gold.px - xau.price, 2) : null;
+    const goldFutBasis = fin(xau?.refPrice) && fin(xau?.price) && xau.price > 0 ? round(((xau.refPrice - xau.price) / xau.price) * 1e4, 1) : null;
+    const goldNote =
+      goldVsSpot != null
+        ? goldVsSpot >= 8
+          ? 'HL Perp spota göre primli'
+          : goldVsSpot <= -8
+          ? 'HL Perp spota göre iskontolu'
+          : 'Spot XAU ile uyumlu'
+        : 'Spot XAU bekleniyor';
+
+    // 3. Brent Petrol: HL BRENT vs ICE Brent
+    const brent = byRow.get('brent');
+    const br = spot['spot-brent'];
+    const brVsSpot = fin(brent?.px) && fin(br?.price) && br.price > 0 ? round(((brent.px - br.price) / br.price) * 1e4, 1) : null;
+    const brVsUsd = fin(brent?.px) && fin(br?.price) ? round(brent.px - br.price, 2) : null;
+    const brNote =
+      brVsSpot != null
+        ? brVsSpot >= 10
+          ? "HL Perp ICE'e göre primli"
+          : brVsSpot <= -10
+          ? "HL Perp ICE'e göre iskontolu"
+          : 'ICE Brent ile uyumlu'
+        : 'ICE Brent bekleniyor';
+
+    // 4. Makro Dolar & BTC: DXY vs EURUSD & BTCUSD
+    const dxy = spot['spot-dxy'];
+    const eur = byRow.get('eur');
+    const btc = byRow.get('btc');
+    const dxyChg1d = fin(dxy?.price) && fin(dxy?.prevClose) && dxy.prevClose > 0 ? dxy.price / dxy.prevClose - 1 : null;
+    const eurRet15 = eur?.w?.[15]?.ret ?? null;
+    const btcRet15 = btc?.w?.[15]?.ret ?? null;
+    const btcBias15 = btc?.bias?.[15]?.score ?? null;
+    let macroNote = 'Dolar dengede';
+    if (dxyChg1d != null) {
+      if (dxyChg1d >= 0.002) macroNote = 'Güçlü DXY baskısı';
+      else if (dxyChg1d <= -0.002) macroNote = 'Zayıf DXY (risk destekli)';
+    } else if (eurRet15 != null) {
+      macroNote = eurRet15 >= 0.001 ? 'EUR güçlü → USD zayıf' : eurRet15 <= -0.001 ? 'EUR zayıf → USD baskısı' : 'FX yatay';
+    }
+    if (btcBias15 != null) {
+      macroNote += btcBias15 >= 20 ? ' · BTC alıcılı' : btcBias15 <= -20 ? ' · BTC satıcılı' : ' · BTC nötr';
+    }
+
+    return [
+      {
+        id: 'ndx',
+        title: 'Nasdaq 100',
+        kind: 'spread',
+        perpLabel: 'HL XYZ100',
+        perpPx: xyz?.px ?? null,
+        refLabel: nq?.price != null ? 'CME NQ1!' : 'NDX Oracle',
+        refPx: nq?.price ?? xyz?.oracle ?? null,
+        oraclePx: xyz?.oracle ?? null,
+        vsOracleBps: ndxVsOracle,
+        vsSpotBps: ndxVsSpot,
+        vsSpotUsd: fin(xyz?.px) && fin(nq?.price) ? round(xyz.px - nq.price, 2) : null,
+        ret15: xyz?.w?.[15]?.ret ?? null,
+        bias15: xyz?.bias?.[15]?.score ?? null,
+        note: ndxNote,
+      },
+      {
+        id: 'gold',
+        title: 'Ons Altın',
+        kind: 'spread',
+        perpLabel: 'HL GOLD',
+        perpPx: gold?.px ?? null,
+        refLabel: xau?.price != null ? 'Spot XAUUSD' : 'XAU Oracle',
+        refPx: xau?.price ?? gold?.oracle ?? null,
+        comexPx: xau?.refPrice ?? null,
+        vsSpotBps: goldVsSpot,
+        vsSpotUsd: goldVsUsd,
+        futBasisBps: goldFutBasis,
+        ret15: gold?.w?.[15]?.ret ?? null,
+        bias15: gold?.bias?.[15]?.score ?? null,
+        note: goldNote,
+      },
+      {
+        id: 'brent',
+        title: 'Brent Petrol',
+        kind: 'spread',
+        perpLabel: 'HL BRENT',
+        perpPx: brent?.px ?? null,
+        refLabel: br?.price != null ? 'ICE Brent' : 'Brent Oracle',
+        refPx: br?.price ?? brent?.oracle ?? null,
+        vsSpotBps: brVsSpot,
+        vsSpotUsd: brVsUsd,
+        ret15: brent?.w?.[15]?.ret ?? null,
+        bias15: brent?.bias?.[15]?.score ?? null,
+        note: brNote,
+      },
+      {
+        id: 'macro',
+        title: 'Makro Dolar & BTC',
+        kind: 'macro',
+        dxyPx: dxy?.price ?? null,
+        dxyChg1d,
+        eurPx: eur?.px ?? null,
+        eurRet15,
+        btcPx: btc?.px ?? null,
+        btcRet15,
+        btcBias15,
+        note: macroNote,
+      },
+    ];
+  }
+
+  function snapshot() {
+    const now = Date.now();
+    if (snapshotCache.payload && now - snapshotCache.at < 900) return snapshotCache.payload;
+    const rows = [];
+    for (const m of byId.values()) {
+      if (!m.analysis) continue;
+      // fiyat ve akış alanlarını en güncel ctx ile tazele (örnekler 5 sn'de bir)
+      const a = { ...m.analysis, px: m.ctx?.mark ?? m.analysis.px, imb: m.imbEma != null ? round(m.imbEma, 3) : m.analysis.imb };
+      a.spark = sparks(m, now);
+      rows.push(a);
+    }
+    const payload = {
+      now,
+      startedAt,
+      ws: wsStatus,
+      markets: rows,
+      groups: groupSummary(rows),
+      crossAssets: buildCrossAssets(rows),
+      events: events.slice(0, 80),
+      validation: validationStats(),
+      config: { sampleSec: SAMPLE_MS / 1000, windows: WINDOWS },
+    };
+    snapshotCache = { at: now, payload };
+    return payload;
+  }
+
+  async function start() {
+    load();
+    connect();
+    await refreshCtxRest();
+    tick();
+    setInterval(tick, SAMPLE_MS);
+    setInterval(refreshCtxRest, 30_000);
+    setInterval(persist, PERSIST_MS);
+    warmCandles().then(() => {
+      for (const m of byId.values()) m.sig = null;
+    });
+    refreshFunding();
+    setInterval(refreshFunding, 30 * 60_000);
+    const bye = () => {
+      persist();
+      process.exit(0);
+    };
+    process.once('SIGTERM', bye);
+    process.once('SIGINT', bye);
+  }
+
+  return { start, snapshot };
+}

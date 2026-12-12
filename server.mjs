@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRadar } from './radar/engine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, 'dist');
@@ -116,6 +117,30 @@ setInterval(collectHlSnapshots, 60_000);
 // Classic Spot & Futures cache (4s TTL)
 let spotCache = { at: 0, payload: null };
 
+// Pozisyon & Momentum Radarı motoru (Hyperliquid WS: ctx + trades + l2Book)
+const radar = createRadar({
+  dataDir: DATA_DIR,
+  seedSnapshots: () => snapHistory,
+  getSpot: () => spotCache.payload,
+});
+radar.start().catch((err) => console.error('[radar] başlatma hatası:', err));
+const radarClients = new Set();
+setInterval(() => {
+  if (radarClients.size === 0) return;
+  const msg = `data: ${JSON.stringify(radar.snapshot())}\n\n`;
+  for (const res of radarClients) {
+    if (res.destroyed || res.writableEnded) {
+      radarClients.delete(res);
+      continue;
+    }
+    try {
+      res.write(msg);
+    } catch {
+      radarClients.delete(res);
+    }
+  }
+}, 1000);
+
 async function fetchYahooChart(symbol) {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=15m&range=5d`;
   const res = await fetch(url, {
@@ -225,19 +250,23 @@ async function getClassicSpot() {
     xauMarket = { ...gc, refPrice: gc.price, source: 'COMEX GC=F' };
   }
 
+  const prev = spotCache.payload?.markets || {};
   const payload = {
     updatedAt: now,
     markets: {
-      'spot-xau': xauMarket,
-      'spot-dxy': dxy ? { ...dxy, refPrice: dxy.price, source: 'ICE DXY' } : null,
-      'spot-brent': brent ? { ...brent, refPrice: brent.price, source: 'ICE BZ=F' } : null,
-      'spot-nq1': nq ? { ...nq, refPrice: nq.price, source: 'CME NQ=F' } : null,
+      'spot-xau': xauMarket || prev['spot-xau'] || null,
+      'spot-dxy': dxy ? { ...dxy, refPrice: dxy.price, source: 'ICE DXY' } : prev['spot-dxy'] || null,
+      'spot-brent': brent ? { ...brent, refPrice: brent.price, source: 'ICE BZ=F' } : prev['spot-brent'] || null,
+      'spot-nq1': nq ? { ...nq, refPrice: nq.price, source: 'CME NQ=F' } : prev['spot-nq1'] || null,
     },
   };
 
   spotCache = { at: now, payload };
   return payload;
 }
+
+getClassicSpot().catch(() => {});
+setInterval(() => getClassicSpot().catch(() => {}), 15_000);
 
 // Short-lived cache for Hyperliquid REST proxy (prevents rate limiting across users)
 const hlProxyCache = new Map();
@@ -309,6 +338,28 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: err.message }));
     }
+    return;
+  }
+
+  if (url.pathname === '/api/radar') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(radar.snapshot()));
+    return;
+  }
+
+  if (url.pathname === '/api/radar/stream') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(`retry: 3000\ndata: ${JSON.stringify(radar.snapshot())}\n\n`);
+    radarClients.add(res);
+    const cleanup = () => radarClients.delete(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
     return;
   }
 

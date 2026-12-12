@@ -64,6 +64,7 @@ export const THEMES = [
 ];
 
 export const LAYOUTS = [
+  { id: 'radar', label: 'Pozisyon Radarı' },
   { id: 'table', label: 'Tablo' },
   { id: 'bento', label: 'Bento Heatmap' },
   { id: 'cockpit', label: 'Split Kokpit' },
