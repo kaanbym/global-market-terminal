@@ -729,7 +729,12 @@ export default function App() {
   const now = useClock();
   const st = getState();
 
-  const [theme, setTheme] = useState(() => readPref('mt-theme', 'terminal'));
+  const [theme, setTheme] = useState(() => {
+    const raw = readPref('mt-theme', 'terminal');
+    const map = { fintech: 'pro', quant: 'pro', paper: 'light' };
+    const norm = map[raw] || raw;
+    return THEMES.some((t) => t.id === norm) ? norm : 'terminal';
+  });
   const [layout, setLayout] = useState(() => readPref('mt-layout', 'radar'));
   const [wideMode, setWideMode] = useState(() => readPref('mt-wide', '1') === '1');
   const [grid, setGrid] = useState(() => readPref('mt-grid', '1') !== '0');
@@ -915,18 +920,24 @@ export default function App() {
               </>
             ) : null}
 
-            <select
-              className="select-pill"
-              value={theme}
-              aria-label="Tema seç"
-              onChange={(e) => setTheme(e.target.value)}
-            >
+            <div className="segmented theme-bar" role="group" aria-label="Tema seç">
               {THEMES.map((t) => (
-                <option key={t.id} value={t.id}>
-                  Tema: {t.label}
-                </option>
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`seg-btn theme-btn ${theme === t.id ? 'active' : ''}`}
+                  onClick={() => setTheme(t.id)}
+                  title={`Tema: ${t.label}`}
+                >
+                  <span
+                    className="theme-swatch"
+                    style={{ background: `linear-gradient(135deg, ${t.swatch[0]} 50%, ${t.swatch[1]} 50%)` }}
+                    aria-hidden="true"
+                  />
+                  <span>{t.label}</span>
+                </button>
               ))}
-            </select>
+            </div>
           </div>
         </div>
       </header>

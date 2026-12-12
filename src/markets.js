@@ -57,10 +57,10 @@ export function tradeUrl(spec, apiCoin) {
 }
 
 export const THEMES = [
-  { id: 'terminal', label: 'Bloomberg Terminal' },
-  { id: 'fintech', label: 'Modern Fintech Dark' },
-  { id: 'paper', label: 'Swiss Light Paper' },
-  { id: 'quant', label: 'Quant Cyber Matrix' },
+  { id: 'terminal', label: 'Bloomberg', swatch: ['#000000', '#ff9f1a'] },
+  { id: 'crimson', label: 'Kırmızı Siyah', swatch: ['#070607', '#ef233c'] },
+  { id: 'pro', label: 'Dark Pro', swatch: ['#0c1017', '#3b82f6'] },
+  { id: 'light', label: 'Beyaz Açık', swatch: ['#ffffff', '#1d4ed8'] },
 ];
 
 export const LAYOUTS = [
