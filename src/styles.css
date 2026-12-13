@@ -4047,3 +4047,31 @@ tr.ob-wall-row.down td {
   outline: none;
   border-color: var(--accent);
 }
+
+.adm-select {
+  padding: 5px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+.adm-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.adm-tag.lim {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: var(--blue);
+  font-weight: 700;
+}
+.adm-tag.lim.full {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: var(--down);
+}

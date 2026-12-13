@@ -164,6 +164,30 @@ export function StealthOutageScreen({ onRetry }) {
   );
 }
 
+const LIMIT_OPTIONS = [
+  { id: 'unlimited', label: 'Sınırsız Cihaz', maxDevices: 0, singleUse: false },
+  { id: 'dev1', label: 'Tek Cihaz (1 Aktif)', maxDevices: 1, singleUse: false },
+  { id: 'dev2', label: 'Maks. 2 Cihaz', maxDevices: 2, singleUse: false },
+  { id: 'dev3', label: 'Maks. 3 Cihaz', maxDevices: 3, singleUse: false },
+  { id: 'dev5', label: 'Maks. 5 Cihaz', maxDevices: 5, singleUse: false },
+  { id: 'single', label: 'Tek Kullanımlık (1 Giriş)', maxDevices: 1, singleUse: true },
+];
+
+function codeToLimitId(c) {
+  if (c?.singleUse) return 'single';
+  const m = Number(c?.maxDevices) || 0;
+  if (m === 1) return 'dev1';
+  if (m === 2) return 'dev2';
+  if (m === 3) return 'dev3';
+  if (m === 5) return 'dev5';
+  return 'unlimited';
+}
+
+function limitIdToPayload(id) {
+  const found = LIMIT_OPTIONS.find((x) => x.id === id) || LIMIT_OPTIONS[0];
+  return { maxDevices: found.maxDevices, singleUse: found.singleUse };
+}
+
 export function AdminPanelModal({ onClose, onCountsChange }) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState('');
@@ -173,11 +197,13 @@ export function AdminPanelModal({ onClose, onCountsChange }) {
   // Yeni şifre ekleme
   const [newLabel, setNewLabel] = useState('');
   const [newCode, setNewCode] = useState('');
+  const [newLimit, setNewLimit] = useState('dev1');
 
   // Mevcut şifre düzenleme
   const [editId, setEditId] = useState(null);
   const [editCode, setEditCode] = useState('');
   const [editLabel, setEditLabel] = useState('');
+  const [editLimit, setEditLimit] = useState('unlimited');
   const [kickOnEdit, setKickOnEdit] = useState(true);
 
   // Admin şifre değiştirme
@@ -357,6 +383,18 @@ export function AdminPanelModal({ onClose, onCountsChange }) {
                           onChange={(e) => setEditCode(e.target.value)}
                           placeholder="Yeni şifre (min 4 kr)"
                         />
+                        <select
+                          className="adm-select"
+                          value={editLimit}
+                          onChange={(e) => setEditLimit(e.target.value)}
+                          aria-label="Cihaz / kullanım limiti"
+                        >
+                          {LIMIT_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
                         <label className="adm-chk">
                           <input
                             type="checkbox"
@@ -370,10 +408,18 @@ export function AdminPanelModal({ onClose, onCountsChange }) {
                           className="adm-btn primary-btn"
                           disabled={busy}
                           onClick={async () => {
+                            const lim = limitIdToPayload(editLimit);
                             const ok = await postAdmin(
                               '/api/admin/code/update',
-                              { id: c.id, label: editLabel, code: editCode, kickExisting: kickOnEdit },
-                              'Misafir şifresi güncellendi.'
+                              {
+                                id: c.id,
+                                label: editLabel,
+                                code: editCode,
+                                maxDevices: lim.maxDevices,
+                                singleUse: lim.singleUse,
+                                kickExisting: kickOnEdit,
+                              },
+                              'Misafir şifresi ve limiti güncellendi.'
                             );
                             if (ok) setEditId(null);
                           }}
@@ -389,6 +435,15 @@ export function AdminPanelModal({ onClose, onCountsChange }) {
                         <div className="adm-code-meta">
                           <b>{c.label}</b>
                           <code className="adm-code-val">{c.code}</code>
+                          {c.singleUse ? (
+                            <span className={`adm-tag lim ${c.loginCount >= 1 ? 'full' : ''}`}>
+                              {c.loginCount >= 1 ? 'TEK KULLANIM · KULLANILDI' : 'TEK KULLANIMLIK'}
+                            </span>
+                          ) : c.maxDevices > 0 ? (
+                            <span className={`adm-tag lim ${(c.activeCount || 0) >= c.maxDevices ? 'full' : ''}`}>
+                              {c.maxDevices === 1 ? 'TEK CİHAZ' : `MAKS ${c.maxDevices}`} ({c.activeCount || 0}/{c.maxDevices})
+                            </span>
+                          ) : null}
                           <span className="adm-tag">
                             {c.onlineCount > 0 ? <span className="up">● {c.onlineCount} online</span> : '0 online'}
                           </span>
@@ -406,10 +461,11 @@ export function AdminPanelModal({ onClose, onCountsChange }) {
                               setEditId(c.id);
                               setEditLabel(c.label);
                               setEditCode(c.code);
-                              setKickOnEdit(true);
+                              setEditLimit(codeToLimitId(c));
+                              setKickOnEdit(false);
                             }}
                           >
-                            Şifre Değiştir
+                            Düzenle
                           </button>
                           <button
                             type="button"
@@ -450,9 +506,15 @@ export function AdminPanelModal({ onClose, onCountsChange }) {
                 className="adm-add-code"
                 onSubmit={async (e) => {
                   e.preventDefault();
+                  const lim = limitIdToPayload(newLimit);
                   const ok = await postAdmin(
                     '/api/admin/code/create',
-                    { label: newLabel, code: newCode },
+                    {
+                      label: newLabel,
+                      code: newCode,
+                      maxDevices: lim.maxDevices,
+                      singleUse: lim.singleUse,
+                    },
                     'Yeni kişi/grup şifresi oluşturuldu.'
                   );
                   if (ok) {
@@ -471,6 +533,18 @@ export function AdminPanelModal({ onClose, onCountsChange }) {
                   onChange={(e) => setNewCode(e.target.value)}
                   placeholder="Özel şifre (min 4 kr)"
                 />
+                <select
+                  className="adm-select"
+                  value={newLimit}
+                  onChange={(e) => setNewLimit(e.target.value)}
+                  aria-label="Yeni şifre cihaz limiti"
+                >
+                  {LIMIT_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
                 <button type="submit" className="adm-btn primary-btn" disabled={busy || !newLabel.trim() || newCode.trim().length < 4}>
                   + Kişiye Özel Şifre Ekle
                 </button>

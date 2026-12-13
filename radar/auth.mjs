@@ -343,6 +343,31 @@ export function createAuthManager({ dataDir, onKickSession }) {
       };
     }
 
+    // 3b. Tek kullanımlık (1 giriş) veya maksimum cihaz limiti kontrolü
+    if (matched.singleUse && (matched.loginCount || 0) >= 1) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Bu tek kullanımlık erişim şifresi daha önce kullanılmış.',
+      };
+    }
+    const maxDev = Number(matched.maxDevices) || 0;
+    if (maxDev > 0) {
+      const activeForCode = Object.values(state.sessions).filter(
+        (s) => s.role === 'guest' && !s.revoked && s.codeId === matched.id
+      ).length;
+      if (activeForCode >= maxDev) {
+        return {
+          ok: false,
+          status: 403,
+          error:
+            maxDev === 1
+              ? 'Bu erişim şifresi şu an başka bir cihazda aktif (tek cihaz limiti).'
+              : `Bu erişim şifresi maksimum cihaz limitine ulaştı (${maxDev}/${maxDev}).`,
+        };
+      }
+    }
+
     // 4. Başarılı misafir girişi
     const sid = crypto.randomBytes(24).toString('base64url');
     const sess = {
@@ -444,8 +469,11 @@ export function createAuthManager({ dataDir, onKickSession }) {
         code: c.code,
         stealthCut: Boolean(c.stealthCut),
         disabled: Boolean(c.disabled),
+        maxDevices: Number(c.maxDevices) || 0,
+        singleUse: Boolean(c.singleUse),
         createdAt: c.createdAt,
         loginCount: c.loginCount || 0,
+        activeCount: guestSessions.filter((s) => s.codeId === c.id).length,
         onlineCount: guestSessions.filter((s) => s.codeId === c.id && s.online).length,
       })),
       sessions: guestSessions,
@@ -464,12 +492,13 @@ export function createAuthManager({ dataDir, onKickSession }) {
     return adminOverview();
   }
 
-  function updateGuestCode({ id, code, label, stealthCut, kickExisting = false }) {
+  function updateGuestCode({ id, code, label, stealthCut, maxDevices, singleUse, kickExisting = false }) {
     const target = state.guestCodes.find((c) => c.id === id);
     if (!target) return { error: 'Şifre kaydı bulunamadı.' };
     if (typeof label === 'string' && label.trim()) {
       target.label = label.trim().slice(0, 40);
     }
+    let codeChanged = false;
     if (typeof code === 'string' && code.trim()) {
       const nextCode = code.trim();
       if (nextCode.length < 4) return { error: 'Şifre en az 4 karakter olmalıdır.' };
@@ -479,7 +508,22 @@ export function createAuthManager({ dataDir, onKickSession }) {
       if (state.guestCodes.some((c) => c.id !== id && c.code === nextCode)) {
         return { error: 'Bu şifre başka bir kayıtta zaten kullanılıyor.' };
       }
+      if (target.code !== nextCode) codeChanged = true;
       target.code = nextCode;
+    }
+    if (typeof singleUse === 'boolean') {
+      target.singleUse = singleUse;
+      if (singleUse) target.maxDevices = 1;
+    }
+    if (maxDevices !== undefined) {
+      const n = Math.round(Number(maxDevices));
+      if (Number.isFinite(n)) {
+        target.maxDevices = Math.max(0, Math.min(50, n));
+        if (target.maxDevices === 0) target.singleUse = false;
+      }
+    }
+    if (codeChanged && target.singleUse) {
+      target.loginCount = 0;
     }
     if (typeof stealthCut === 'boolean') {
       target.stealthCut = stealthCut;
@@ -502,7 +546,7 @@ export function createAuthManager({ dataDir, onKickSession }) {
     return { ok: true, overview: adminOverview() };
   }
 
-  function createGuestCode({ label, code }) {
+  function createGuestCode({ label, code, maxDevices = 0, singleUse = false }) {
     const cleanLabel = String(label || '').trim().slice(0, 40);
     const cleanCode = String(code || '').trim();
     if (!cleanLabel) return { error: 'Lütfen bir etiket (örn. kişi veya grup adı) girin.' };
@@ -513,6 +557,8 @@ export function createAuthManager({ dataDir, onKickSession }) {
     if (state.guestCodes.some((c) => c.code === cleanCode)) {
       return { error: 'Bu şifre zaten tanımlı.' };
     }
+    const isSingle = Boolean(singleUse);
+    const parsedMax = isSingle ? 1 : Math.max(0, Math.min(50, Math.round(Number(maxDevices) || 0)));
     const id = 'code_' + crypto.randomBytes(5).toString('hex');
     state.guestCodes.push({
       id,
@@ -520,6 +566,8 @@ export function createAuthManager({ dataDir, onKickSession }) {
       code: cleanCode,
       stealthCut: false,
       disabled: false,
+      maxDevices: parsedMax,
+      singleUse: isSingle,
       createdAt: Date.now(),
       loginCount: 0,
     });
