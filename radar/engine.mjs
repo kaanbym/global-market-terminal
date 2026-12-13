@@ -630,6 +630,8 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       }
     }
     seedFromSnapshots();
+    for (const m of byId.values()) m.sig = null;
+    tick();
   }
 
   async function refreshFunding() {
@@ -676,7 +678,8 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     const v = valueAt(m.samples, 'px', t, 30_000);
     if (v != null) return v;
     const i = idxAtOrBefore(m.candles, t);
-    if (i >= 0 && t - m.candles[i].t <= 180_000) return m.candles[i].c;
+    // Hyperliquid 1dk mumları işlemsiz dakikaları atlar; önceki mumun kapanışı o andaki gerçek son fiyattır
+    if (i >= 0 && t - m.candles[i].t <= 120 * 60_000) return m.candles[i].c;
     return valueAt(m.samples, 'px', t, LOOKUP_TOL_MS);
   }
   const oiAt = (m, t) => valueAt(m.samples, 'oi', t);
