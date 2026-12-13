@@ -1120,6 +1120,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     }
     const oi = [];
     const cvd = [];
+    const prim = [];
     let flowSpanMin = 60;
     if (m.samples.length >= 2) {
       const tStart = Math.max(now - 60 * 60_000, m.samples[0].t);
@@ -1135,9 +1136,211 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         const mark = m.ctx?.mark || s.px || 0;
         oi.push(fin(s.oi) ? round(s.oi * mark, 0) : null);
         cvd.push(Math.round((s.cvd ?? 0) - cvd0));
+        const pBps = fin(s.px) && fin(s.or) && s.or > 0 ? ((s.px - s.or) / s.or) * 1e4 : fin(s.pm) ? s.pm * 1e4 : null;
+        prim.push(round(pBps, 2));
       }
     }
-    return { px, oi, cvd, flowSpanMin };
+    return { px, oi, cvd, prim, flowSpanMin };
+  }
+
+  const SPOT_REF_MAP = {
+    xyz100: { key: 'spot-nq1', label: 'CME NQ1!' },
+    sp500: { key: 'spot-es', label: 'CME ES1!' },
+    gold: { key: 'spot-xau', label: 'Spot XAUUSD' },
+    brent: { key: 'spot-brent', label: 'ICE Brent' },
+  };
+
+  function buildEvolution(m, a, now, spot) {
+    const baseApr = baseFunding(m.spec.coin) * 24 * 365;
+    const spotSpec = SPOT_REF_MAP[m.spec.id];
+    const spotObj = spotSpec ? spot?.[spotSpec.key] : null;
+    const spotPx = fin(spotObj?.price) ? spotObj.price : null;
+    const spotSpreadBps = fin(a.px) && fin(spotPx) && spotPx > 0 ? round(((a.px - spotPx) / spotPx) * 1e4, 1) : null;
+    const spotSpreadUsd = fin(a.px) && fin(spotPx) ? round(a.px - spotPx, 2) : null;
+    const basisBps = fin(a.basisBps) ? a.basisBps : fin(a.premBps) ? a.premBps : 0;
+    const primEffBps = spotSpreadBps != null ? round(0.6 * basisBps + 0.4 * spotSpreadBps, 1) : round(basisBps, 1);
+
+    const fundForce = round(100 * tanh(((a.fundApr ?? baseApr) - baseApr) / 0.16), 1) ?? 0;
+    const primForce = round(100 * tanh((primEffBps ?? 0) / 10), 1) ?? 0;
+    const crowdForce = fin(a.crowd) ? a.crowd : 0;
+
+    const rz15 = a.w[15]?.retZ ?? 0;
+    const rz5 = a.w[5]?.retZ ?? rz15;
+    const momForce = round(100 * tanh((rz15 * 0.65 + rz5 * 0.35) / 1.8), 1) ?? 0;
+    const flowForce = a.w[15]?.flowEff != null ? round(100 * clamp(a.w[15].flowEff * 2.5, -1, 1), 1) : 0;
+    const oiScore = a.w[15]?.oiZ != null ? round(100 * tanh(a.w[15].oiZ / 2.2), 1) : 0;
+    const regForce = round(regimeDir(a.regime[15], 15) * 100, 1) ?? 0;
+
+    const x = round(clamp(0.42 * fundForce + 0.42 * primForce + 0.16 * crowdForce, -100, 100), 1);
+    const y = round(clamp(0.45 * momForce + 0.30 * flowForce + 0.25 * regForce, -100, 100), 1);
+
+    // Son 60 dk faz yörüngesi (en fazla 20 nokta)
+    const sig = m.sig;
+    const trail = [];
+    if (m.samples.length >= 2) {
+      const tStart = Math.max(now - 60 * 60_000, m.samples[0].t);
+      const spanMs = Math.max(15_000, now - tStart);
+      const N = Math.min(20, Math.max(3, Math.floor(m.samples.length / 2)));
+      for (let k = 0; k < N; k += 1) {
+        const t = k === N - 1 ? now : tStart + (k / (N - 1)) * spanMs;
+        if (k === N - 1) {
+          trail.push({ dt: 0, x, y, fundF: fundForce, primF: primForce, oiS: oiScore, primBps: primEffBps });
+          continue;
+        }
+        const idx = idxAtOrBefore(m.samples, t);
+        const s = idx >= 0 ? m.samples[idx] : m.samples[0];
+        const sFundF = fin(s.f) ? 100 * tanh((s.f * 24 * 365 - baseApr) / 0.16) : fundForce;
+        const sBasis = fin(s.px) && fin(s.or) && s.or > 0 ? ((s.px - s.or) / s.or) * 1e4 : fin(s.pm) ? s.pm * 1e4 : 0;
+        const sPrimF = 100 * tanh(sBasis / 10);
+        const pxPrev = pxAt(m, t - 10 * 60_000);
+        const sRet = fin(s.px) && fin(pxPrev) && pxPrev > 0 ? s.px / pxPrev - 1 : 0;
+        const sRetZ = sig?.p ? clamp(sRet / (sig.p * Math.sqrt(10)), -6, 6) : sRet * 500;
+        const sMomF = 100 * tanh(sRetZ / 1.8);
+        const oiPrev = oiAt(m, t - 10 * 60_000);
+        const sOiChg = fin(s.oi) && fin(oiPrev) && oiPrev > 0 ? s.oi / oiPrev - 1 : 0;
+        const sOiZ = sig?.o ? clamp(sOiChg / (sig.o * Math.sqrt(10)), -6, 6) : 0;
+        const sOiS = 100 * tanh(sOiZ / 2.2);
+        const sX = round(clamp(0.45 * sFundF + 0.45 * sPrimF + 0.10 * crowdForce, -100, 100), 1);
+        const sY = round(clamp(0.75 * sMomF + 0.25 * clamp(sOiS * sgn(sMomF || 1), -100, 100), -100, 100), 1);
+        trail.push({
+          dt: Math.round((now - t) / 60_000),
+          x: sX,
+          y: sY,
+          fundF: round(sFundF, 1),
+          primF: round(sPrimF, 1),
+          oiS: round(sOiS, 1),
+          primBps: round(sBasis, 1),
+        });
+      }
+    } else {
+      trail.push({ dt: 0, x, y, fundF: fundForce, primF: primForce, oiS: oiScore, primBps: primEffBps });
+    }
+
+    // Hız vektörü (son ~10 dk değişim) ve Prim/Basis geri çekim kuvveti
+    const refPt = trail.find((p) => p.dt <= 12) || trail[0];
+    const vx = round(clamp((x - refPt.x) * 0.7, -35, 35), 1);
+    const vy = round(clamp((y - refPt.y) * 0.7, -35, 35), 1);
+    const primPull = round(clamp(-(primForce * 0.44 + crowdForce * 0.18), -45, 45), 1);
+
+    // Zıtlaşma ve Devam analizi
+    const r15 = a.regime[15]?.code;
+    const divOi = Math.abs(momForce) >= 18 && (oiScore <= -18 || r15 === 'LONG_UNWIND' || r15 === 'SHORT_COVER');
+    const divFlow = a.regime[15]?.confirm === false;
+    const divPrim = (momForce >= 18 && primForce <= -15) || (momForce <= -18 && primForce >= 15);
+    const primStretched = Math.abs(primEffBps ?? 0) >= 8 || Math.abs(a.basisZ ?? 0) >= 1.8 || Math.abs(x) >= 50;
+    const oppQuad = x * y < -220;
+
+    let cont = 50;
+    if ((r15 === 'LONG_BUILD' || r15 === 'SHORT_BUILD') && oiScore >= 12) cont += 20;
+    if (a.regime[15]?.confirm === true) cont += 14;
+    if (Math.abs(rz5) >= 0.4 && Math.abs(rz15) >= 0.4 && sgn(rz5) === sgn(rz15)) cont += 8;
+    if (Math.abs(y) >= 22 && !primStretched && !divOi) cont += 8;
+    if (divOi) cont -= 18;
+    if (divFlow) cont -= 16;
+    if (divPrim) cont -= 10;
+    if (primStretched) cont -= Math.min(24, Math.round(Math.abs(x) * 0.36));
+    if (oppQuad) cont -= 18;
+
+    const contProb = clamp(Math.round(cont), 10, 92);
+    const revProb = 100 - contProb;
+
+    let code = 'BALANCE';
+    let label = 'DENGEDE / YÖN ARIYOR';
+    let shortLabel = 'DENGEDE';
+    let tone = 'flat';
+    let reason = 'Funding, OI ve prim dengede; yeni pozisyon dalgası bekleniyor.';
+
+    if ((x >= 22 && y <= -12) || (a.risk?.side === 'long' && a.risk.value >= 30) || (r15 === 'LONG_UNWIND' && x >= 10)) {
+      code = 'REV_DOWN';
+      label = 'ZITLAŞMA → AŞAĞI DÖNÜŞ ↓';
+      shortLabel = 'ZITLAŞMA ↓';
+      tone = 'down';
+      reason = `Long tarafı primli/kalabalık (prim ${primEffBps >= 0 ? '+' : ''}${primEffBps} bps) iken ivme ve OI aşağı kırıldı — long çözülme riski.`;
+    } else if ((x <= -22 && y >= 12) || (a.risk?.side === 'short' && a.risk.value >= 30) || (r15 === 'SHORT_COVER' && x <= -10)) {
+      code = 'REV_UP';
+      label = 'ZITLAŞMA → YUKARI SQUEEZE ↑';
+      shortLabel = 'SQUEEZE ↑';
+      tone = 'up';
+      reason = `Short tarafı iskontolu/kalabalık (prim ${primEffBps >= 0 ? '+' : ''}${primEffBps} bps) iken alıcı ivme yukarı kırdı — short squeeze baskısı.`;
+    } else if (y >= 16 && (primStretched || divOi || divFlow || contProb < 46)) {
+      code = 'EXHAUST_UP';
+      label = 'YORULUYOR / HAREKET BİTİYOR ↘';
+      shortLabel = 'YORULMA ↘';
+      tone = 'warn';
+      reason = primStretched
+        ? `Yukarı hareket aşırı prim (${primEffBps >= 0 ? '+' : ''}${primEffBps} bps) ve yüksek funding bölgesinde; kâr realizasyonu / geri çekilme yakın.`
+        : 'Fiyat yükselirken OI veya taker akışı zayıflıyor — yükseliş nefesi daralıyor.';
+    } else if (y <= -16 && (primStretched || divOi || divFlow || contProb < 46)) {
+      code = 'EXHAUST_DOWN';
+      label = 'DİP YORULMASI / TEPKİ YAKIN ↗';
+      shortLabel = 'DİP TEPKİ ↗';
+      tone = 'up2';
+      reason = primStretched
+        ? `Satış baskısı aşırı iskonto (${primEffBps >= 0 ? '+' : ''}${primEffBps} bps) bölgesinde; spota doğru tepki alımı potansiyeli artıyor.`
+        : 'Fiyat düşerken satış hacmi / OI baskısı zayıflıyor — düşüş ivmesi bitiyor olabilir.';
+    } else if (r15 === 'ACCUM' && oiScore >= 18) {
+      code = 'COIL';
+      label = 'SIKIŞMA / KIRILIM HAZIRLIĞI';
+      shortLabel = 'SIKIŞMA';
+      tone = 'warn';
+      reason = 'Fiyat dar bantta kalırken OI birikiyor; kırılım yönünde sert hızlanma beklenir.';
+    } else if (y >= 14 && contProb >= 52) {
+      code = 'CONT_UP';
+      label = 'HAREKET DEVAM EDİYOR ↑';
+      shortLabel = 'DEVAM ↑';
+      tone = 'up';
+      reason = `OI ve taker akışı yükselişi destekliyor, prim (${primEffBps >= 0 ? '+' : ''}${primEffBps} bps) henüz aşırı ısınmadı.`;
+    } else if (y <= -14 && contProb >= 52) {
+      code = 'CONT_DOWN';
+      label = 'HAREKET DEVAM EDİYOR ↓';
+      shortLabel = 'DEVAM ↓';
+      tone = 'down';
+      reason = `OI ve satıcı akışı düşüşü teyit ediyor, iskonto (${primEffBps >= 0 ? '+' : ''}${primEffBps} bps) kontrollü seviyede.`;
+    }
+
+    const isRev = code === 'REV_DOWN' || code === 'REV_UP' || code === 'EXHAUST_UP' || code === 'EXHAUST_DOWN';
+    const projY = round(
+      clamp(
+        isRev ? y + vy * 0.45 + primPull * 0.9 - sgn(y) * 14 : y + vy * 0.55 + sgn(y || 0) * 14 + primPull * 0.22,
+        -95,
+        95
+      ),
+      1
+    );
+    const projX = round(clamp(x + vx * 0.45 + y * 0.16 + primPull * 0.3, -95, 95), 1);
+
+    return {
+      x,
+      y,
+      vx,
+      vy,
+      projX,
+      projY,
+      fundForce,
+      primForce,
+      momForce,
+      flowForce,
+      oiScore,
+      primPull,
+      basisBps: round(basisBps, 1),
+      spotRefLabel: spotSpec?.label || 'Oracle',
+      spotRefPx: spotPx ?? a.oracle ?? null,
+      spotSpreadBps,
+      spotSpreadUsd,
+      primEffBps,
+      divOi,
+      divFlow,
+      divPrim,
+      primStretched,
+      contProb,
+      revProb,
+      code,
+      label,
+      shortLabel,
+      tone,
+      reason,
+      trail,
+    };
   }
 
   function groupSummary(rows) {
@@ -1354,12 +1557,14 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
   function snapshot() {
     const now = Date.now();
     if (snapshotCache.payload && now - snapshotCache.at < 900) return snapshotCache.payload;
+    const spot = typeof getSpot === 'function' ? getSpot()?.markets || {} : {};
     const rows = [];
     for (const m of byId.values()) {
       if (!m.analysis) continue;
       // fiyat ve akış alanlarını en güncel ctx ile tazele (örnekler 5 sn'de bir)
       const a = { ...m.analysis, px: m.ctx?.mark ?? m.analysis.px, imb: m.imbEma != null ? round(m.imbEma, 3) : m.analysis.imb };
       a.spark = sparks(m, now);
+      a.evo = buildEvolution(m, a, now, spot);
       rows.push(a);
     }
     const payload = {

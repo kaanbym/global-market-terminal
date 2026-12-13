@@ -66,6 +66,7 @@ export const THEMES = [
 
 export const LAYOUTS = [
   { id: 'radar', label: 'Pozisyon Radarı' },
+  { id: 'evolution', label: 'Evrim Haritası' },
   { id: 'table', label: 'Fiyat Ekranı' },
   { id: 'overview', label: 'Özet & Makas' },
   { id: 'alerts', label: 'Alarmlar' },

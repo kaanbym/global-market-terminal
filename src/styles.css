@@ -2099,3 +2099,339 @@ tr.rd-row.selected td {
 .rd-events li.clickable:hover {
   outline: 1px solid var(--accent);
 }
+
+/* ── Evrim Haritası (Animasyonlu Faz Uzayı & Prim Etkileşimi) ─────────────── */
+.evo-screen {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.evo-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 5px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+
+.evo-core-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.evo-main {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 460px;
+  overflow: hidden;
+}
+@media (max-width: 1160px) {
+  .evo-main {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .evo-canvas-wrap {
+    min-height: 460px;
+  }
+}
+
+.evo-canvas-wrap {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  cursor: crosshair;
+}
+
+.evo-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.evo-canvas-badge {
+  position: absolute;
+  top: 8px;
+  left: 50px;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 10px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  padding: 2px 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+}
+
+.evo-tooltip {
+  position: absolute;
+  z-index: 15;
+  pointer-events: none;
+  width: 220px;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 7px 9px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 10.5px;
+}
+.evo-tt-h {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.evo-tt-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.evo-side {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 10px;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.evo-side::-webkit-scrollbar {
+  width: 7px;
+}
+.evo-side::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+
+.evo-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.evo-verdict-card {
+  border-left: 3px solid var(--border-strong);
+}
+.evo-verdict-card.up,
+.evo-verdict-card.up2 {
+  border-left-color: var(--up);
+}
+.evo-verdict-card.down,
+.evo-verdict-card.down2 {
+  border-left-color: var(--down);
+}
+.evo-verdict-card.warn {
+  border-left-color: var(--warn);
+}
+
+.evo-big-verdict {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+.evo-big-verdict.up,
+.evo-big-verdict.up2 { color: var(--up); }
+.evo-big-verdict.down,
+.evo-big-verdict.down2 { color: var(--down); }
+.evo-big-verdict.warn { color: var(--warn); }
+
+.evo-prob {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.evo-prob-lbls {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.evo-prob-bar {
+  display: flex;
+  height: 7px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+.evo-prob-cont {
+  background: var(--up);
+  transition: width 0.25s ease;
+}
+.evo-prob-rev {
+  background: var(--warn);
+  transition: width 0.25s ease;
+}
+
+.evo-reason {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.evo-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.evo-card-t {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--group-title);
+}
+
+.evo-gauge-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.evo-gauge-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--muted);
+}
+.evo-gauge {
+  position: relative;
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.28), var(--surface-2) 50%, rgba(245, 158, 11, 0.3));
+  border: 1px solid var(--border);
+}
+.evo-gauge-mid {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-strong);
+}
+.evo-gauge-dot {
+  position: absolute;
+  top: 50%;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--bg);
+  transition: left 0.2s ease;
+}
+.evo-gauge-dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+.evo-gauge-dot.blue { background: var(--blue); box-shadow: 0 0 8px var(--blue); }
+.evo-gauge-spot {
+  position: absolute;
+  top: 50%;
+  width: 5px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--accent);
+  transform: translate(-50%, -50%);
+  opacity: 0.8;
+}
+
+.evo-kvgrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px 10px;
+  font-size: 10.5px;
+}
+.evo-kvgrid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.evo-sim {
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.evo-sim-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--muted);
+}
+.evo-sim input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.evo-tracks {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.evo-track {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 4px 5px;
+}
+.evo-track-h {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 9.5px;
+  margin-bottom: 2px;
+}
+.evo-track-svg {
+  display: block;
+  width: 100%;
+  height: 34px;
+}
+
+.evo-qlist {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.evo-qrow {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 82px 52px 1fr auto;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-align: left;
+}
+.evo-qrow:hover,
+.evo-qrow.active {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
