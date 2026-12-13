@@ -528,7 +528,8 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         m.imbEma += a * (imb - m.imbEma);
       }
       m.imbAt = now;
-      m.book = { imb, bidUsd: bUsd, askUsd: aUsd, spreadBps: parsed.spreadBps, at: now };
+      const activeB = isWide ? m.bookWide : m.bookRaw;
+      m.book = { imb, bidUsd: bUsd, askUsd: aUsd, spreadBps: activeB?.spreadBps ?? round(((ba - bb) / mid) * 1e4, 2), at: now };
     }
   }
 
