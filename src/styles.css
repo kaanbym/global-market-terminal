@@ -427,7 +427,7 @@ h1 {
 .picker li button {
   width: 100%;
   display: grid;
-  grid-template-columns: 86px 52px 1fr auto;
+  grid-template-columns: 108px 52px 1fr auto;
   gap: 8px;
   align-items: center;
   text-align: left;
@@ -448,8 +448,12 @@ h1 {
 }
 
 .picker-ticker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-weight: 700;
   color: var(--ticker);
+  white-space: nowrap;
 }
 
 .picker-dex,
@@ -1430,6 +1434,11 @@ footer code {
 }
 .rd-gcard.up { border-left-color: var(--up); }
 .rd-gcard.down { border-left-color: var(--down); }
+.rd-gcard.core {
+  border-color: var(--border-strong);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+.rd-gcard.core .rd-gtitle { color: var(--accent); }
 .rd-gtitle {
   font-size: 10px;
   letter-spacing: 0.06em;
@@ -1468,6 +1477,14 @@ footer code {
   flex-direction: column;
   gap: 4px;
 }
+.rd-xcard.priority {
+  border-top: 2px solid var(--accent);
+  cursor: pointer;
+}
+.rd-xcard.priority:hover {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
 .rd-xhead {
   display: flex;
   align-items: center;
@@ -1475,6 +1492,9 @@ footer code {
   gap: 8px;
 }
 .rd-xtitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -1492,6 +1512,13 @@ footer code {
 .rd-xnote {
   font-size: 10.5px;
   color: var(--muted);
+}
+.rd-xfoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .rd-alertbar {
   display: flex;
@@ -1527,18 +1554,23 @@ footer code {
 }
 .rd-tablewrap { overflow-x: auto; }
 .rd-table { font-size: 10.5px; }
-.rd-table th, .rd-table td { padding-left: 3.5px; padding-right: 3.5px; }
+.rd-table th, .rd-table td { padding-left: 3px; padding-right: 3px; }
 .rd-table td { height: 26px; }
 .rd-table td.ctr { text-align: center; }
+.rd-table .tk-cell { gap: 4px; }
+.rd-table .exp-caret { width: 9px; font-size: 8.5px; }
+.rd-table .rd-pill { padding: 1px 4px; }
 .rd-row { cursor: pointer; }
 tr.rd-row.up td { background: var(--row-up); }
 tr.rd-row.down td { background: var(--row-down); }
 tr.rd-row.flat td { background: var(--row-flat); }
+tr.rd-row.core td.ticker { border-left: 2px solid var(--accent); }
+tr.group.core-group .group-btn { color: var(--accent); }
 .rd-row:hover td { background-image: linear-gradient(var(--row-hover), var(--row-hover)); }
 .rd-row.stale { opacity: 0.45; }
 .rd-tk { color: var(--ticker); font-weight: 700; }
 .rd-table small { font-size: 9px; }
-.rd-sparkcell { text-align: center; padding: 0 3px; }
+.rd-sparkcell { text-align: center; padding: 0 2px; }
 .rd-spark { display: block; margin: 0 auto; }
 .rd-oi { background-image: linear-gradient(var(--oi-tint), var(--oi-tint)); }
 .rd-fund { background-image: linear-gradient(var(--fund-tint), var(--fund-tint)); }
@@ -1649,10 +1681,41 @@ tr.rd-row.flat td { background: var(--row-flat); }
 .rd-events li { border-left: 3px solid var(--border); padding: 3px 6px; background: var(--surface-2); border-radius: 2px; }
 .rd-events li.up { border-left-color: var(--up); }
 .rd-events li.down { border-left-color: var(--down); }
-.rd-ev-h { display: flex; gap: 6px; align-items: baseline; font-size: 11px; }
+.rd-ev-h { display: flex; gap: 6px; align-items: center; font-size: 11px; }
 .rd-ev-h time { color: var(--muted); font-size: 10px; }
 .rd-ev-h b { color: var(--ticker); }
 .rd-events li.up .rd-ev-title { color: var(--up); font-weight: 700; }
 .rd-events li.down .rd-ev-title { color: var(--down); font-weight: 700; }
 .rd-ev-d { font-size: 10px; color: var(--muted); margin-top: 1px; }
 .rd-legend { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 5px; font-size: 10.5px; color: var(--muted); line-height: 1.4; }
+
+/* ── Market Brand Logos ──────────────────────────────────────────────────── */
+.mkt-logo {
+  display: inline-block;
+  vertical-align: middle;
+  flex: none;
+}
+.tk-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.bento-head-l {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.cockpit-item-l,
+.col-row-l {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tape-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}

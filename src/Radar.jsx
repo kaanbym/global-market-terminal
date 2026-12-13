@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { fmtPx, fmtPct, fmtCompact, fmtClock } from './format.js';
+import MarketLogo from './MarketLogo.jsx';
 
 // ───────────────────────── veri ─────────────────────────
 let radarState = { data: null, status: 'connecting' };
@@ -199,8 +200,9 @@ const REG_ORDER = [
 function GroupCard({ g }) {
   const tone = g.headline.includes('LONG') || g.headline.includes('YUKARI') ? 'up' : g.headline.includes('SHORT') || g.headline.includes('AŞAĞI') ? 'down' : 'flat';
   return (
-    <div className={`rd-gcard ${tone}`}>
+    <div className={`rd-gcard ${tone} ${g.id === 'core' ? 'core' : ''}`}>
       <div className="rd-gtitle">
+        {g.id === 'core' ? '★ ' : ''}
         {g.title} <span className="dim">({g.n})</span>
       </div>
       <div className={`rd-headline ${tone}`}>{g.headline}</div>
@@ -243,7 +245,7 @@ function GroupCard({ g }) {
   );
 }
 
-function CrossAssetStrip({ items }) {
+function CrossAssetStrip({ items, onSelect }) {
   if (!Array.isArray(items) || items.length === 0) return null;
   return (
     <div className="rd-xstrip">
@@ -252,7 +254,10 @@ function CrossAssetStrip({ items }) {
           return (
             <div key={x.id} className="rd-xcard">
               <div className="rd-xhead">
-                <span className="rd-xtitle">{x.title}</span>
+                <span className="rd-xtitle">
+                  <MarketLogo id="dxy" ticker="DXY" size={15} />
+                  <span>{x.title}</span>
+                </span>
                 <span className={`rd-pill ${x.btcBias15 >= 15 ? 'up3' : x.btcBias15 <= -15 ? 'down3' : 'flat'}`}>
                   BTC Bias {fin(x.btcBias15) ? (x.btcBias15 > 0 ? `+${x.btcBias15}` : x.btcBias15) : '—'}
                 </span>
@@ -260,9 +265,6 @@ function CrossAssetStrip({ items }) {
               <div className="rd-xrows">
                 <span>
                   DXY <b>{fmtPx(x.dxyPx)}</b> <small className={sgnCls(x.dxyChg1d)}>{fmtPct(x.dxyChg1d, 2)}</small>
-                </span>
-                <span>
-                  EURUSD <b>{fmtPx(x.eurPx)}</b> <small className={sgnCls(x.eurRet15)}>{fmtPct(x.eurRet15, 2)}</small>
                 </span>
                 <span>
                   BTCUSD <b>{fmtPx(x.btcPx)}</b> <small className={sgnCls(x.btcRet15)}>{fmtPct(x.btcRet15, 2)}</small>
@@ -274,10 +276,19 @@ function CrossAssetStrip({ items }) {
         }
         const spreadBps = x.vsSpotBps ?? x.vsOracleBps;
         const spreadCls = sgnCls(spreadBps, 2);
+        const logoId = x.marketId || x.id;
         return (
-          <div key={x.id} className="rd-xcard">
+          <div
+            key={x.id}
+            className={`rd-xcard ${x.priority ? 'priority' : ''}`}
+            onClick={x.marketId && onSelect ? () => onSelect(x.marketId) : undefined}
+            title={x.marketId ? `${x.title} detayını aç/kapat` : undefined}
+          >
             <div className="rd-xhead">
-              <span className="rd-xtitle">{x.title}</span>
+              <span className="rd-xtitle">
+                <MarketLogo id={logoId} ticker={x.perpLabel} size={16} />
+                <span>{x.title}</span>
+              </span>
               <span className={`rd-pill ${spreadBps != null && spreadBps >= 8 ? 'up' : spreadBps != null && spreadBps <= -8 ? 'down' : 'flat'}`}>
                 {fin(spreadBps) ? `${fmtBps(spreadBps)} bps` : '—'}
                 {fin(x.vsSpotUsd) ? ` (${x.vsSpotUsd >= 0 ? '+' : '-'}$${Math.abs(x.vsSpotUsd).toFixed(2)})` : ''}
@@ -294,10 +305,13 @@ function CrossAssetStrip({ items }) {
                 15dk <b className={sgnCls(x.ret15)}>{fmtPct(x.ret15, 2)}</b>
               </span>
             </div>
-            <div className="rd-xnote">
-              <span className={spreadCls}>{x.note}</span>
-              {fin(x.vsOracleBps) && x.vsSpotBps != null ? <span className="dim"> · Oracle fark {fmtBps(x.vsOracleBps)} bps</span> : null}
-              {fin(x.futBasisBps) ? <span className="dim"> · COMEX baz {fmtBps(x.futBasisBps)} bps</span> : null}
+            <div className="rd-xnote rd-xfoot">
+              <span>
+                <span className={spreadCls}>{x.note}</span>
+                {fin(x.vsOracleBps) && x.vsSpotBps != null ? <span className="dim"> · Oracle {fmtBps(x.vsOracleBps)} bps</span> : null}
+                {fin(x.futBasisBps) ? <span className="dim"> · COMEX {fmtBps(x.futBasisBps)} bps</span> : null}
+              </span>
+              {x.verdict?.label ? <span className={`rd-pill ${x.verdict.tone || 'flat'}`}>{x.verdict.label}</span> : null}
             </div>
           </div>
         );
@@ -437,6 +451,7 @@ const FILTERS = [
 export default function RadarView({ q = '' }) {
   const { data, status } = useRadar();
   const [expanded, setExpanded] = useState(() => new Set(['xyz100']));
+  const [collapsedGroups, setCollapsedGroups] = useState(() => new Set(['other']));
   const [sort, setSort] = useState('default');
   const [modeFilter, setModeFilter] = useState('all');
 
@@ -480,9 +495,18 @@ export default function RadarView({ q = '' }) {
       else n.add(id);
       return n;
     });
+  const toggleGroup = (gid) =>
+    setCollapsedGroups((prev) => {
+      const n = new Set(prev);
+      if (n.has(gid)) n.delete(gid);
+      else n.add(gid);
+      return n;
+    });
 
+  const primaryGroups = data.groups.filter((g) => !g.secondary);
   const groupsInOrder = data.groups.map((g) => ({ ...g, rows: rows.filter((r) => r.group === g.id) }));
   const flat = sort !== 'default';
+  const autoExpand = q.trim().length > 0 || modeFilter !== 'all';
 
   const renderRow = (m) => {
     const isOpen = expanded.has(m.id);
@@ -490,14 +514,17 @@ export default function RadarView({ q = '' }) {
     const rowDir = fin(b15Score) ? (b15Score >= 15 ? 'up' : b15Score <= -15 ? 'down' : 'flat') : 'flat';
     return (
       <Fragment key={m.id}>
-        <tr className={`rd-row ${rowDir} ${m.stale ? 'stale' : ''}`} onClick={() => toggle(m.id)}>
+        <tr className={`rd-row ${rowDir} ${m.group === 'core' ? 'core' : ''} ${m.stale ? 'stale' : ''}`} onClick={() => toggle(m.id)}>
           <td className="ticker">
-            <span className="exp-caret">{isOpen ? '▼' : '▶'}</span>
-            <span className="rd-tk">{m.ticker}</span>
+            <span className="tk-cell">
+              <span className="exp-caret">{isOpen ? '▼' : '▶'}</span>
+              <MarketLogo id={m.id} ticker={m.ticker} coin={m.coin} size={15} />
+              <span className="rd-tk">{m.ticker}</span>
+            </span>
           </td>
           <td className="num px">{fmtPx(m.px)}</td>
           <td className="rd-sparkcell">
-            <Spark points={m.spark?.px} width={42} height={18} />
+            <Spark points={m.spark?.px} width={36} height={18} />
           </td>
           <td>
             <span className={`rd-pill ${m.verdict?.tone || 'flat'}`}>{m.verdict?.label || 'DENGEDE / İZLE'}</span>
@@ -621,7 +648,7 @@ export default function RadarView({ q = '' }) {
       </div>
 
       <div className="rd-groups">
-        {data.groups.map((g) => (
+        {primaryGroups.map((g) => (
           <GroupCard key={g.id} g={g} />
         ))}
         <div className="rd-gcard rd-val">
@@ -643,7 +670,7 @@ export default function RadarView({ q = '' }) {
         </div>
       </div>
 
-      <CrossAssetStrip items={data.crossAssets} />
+      <CrossAssetStrip items={data.crossAssets} onSelect={toggle} />
 
       <div className="rd-alertbar">
         <b className="rd-warn">⚡ SON ALARMLAR:</b>
@@ -657,6 +684,7 @@ export default function RadarView({ q = '' }) {
               title={`${fmtClock(e.t)} — ${e.detail}`}
             >
               <time className="dim">{new Date(e.t).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour12: false })}</time>
+              <MarketLogo id={e.id} ticker={e.ticker} size={13} />
               <b>{e.ticker}</b>
               <span className={e.side > 0 ? 'up' : e.side < 0 ? 'down' : ''}>{e.title}</span>
             </span>
@@ -700,22 +728,28 @@ export default function RadarView({ q = '' }) {
               ) : flat ? (
                 rows.map(renderRow)
               ) : (
-                groupsInOrder.map((g) =>
-                  g.rows.length ? (
+                groupsInOrder.map((g) => {
+                  if (!g.rows.length) return null;
+                  const isCol = !autoExpand && collapsedGroups.has(g.id);
+                  return (
                     <Fragment key={g.id}>
-                      <tr className="group">
+                      <tr className={`group ${g.id === 'core' ? 'core-group' : ''}`}>
                         <td colSpan={19}>
-                          <span className="group-btn">
-                            <span>▼</span>
-                            <span>{g.title}</span>
+                          <button type="button" className="group-btn" onClick={() => toggleGroup(g.id)}>
+                            <span>{isCol ? '▶' : '▼'}</span>
+                            <span>
+                              {g.id === 'core' ? '★ ' : ''}
+                              {g.title}
+                            </span>
                             <span className="gcount">({g.rows.length})</span>
-                          </span>
+                            {isCol && g.secondary ? <span className="gbadge">Tıkla aç</span> : null}
+                          </button>
                         </td>
                       </tr>
-                      {g.rows.map(renderRow)}
+                      {!isCol ? g.rows.map(renderRow) : null}
                     </Fragment>
-                  ) : null
-                )
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -730,6 +764,7 @@ export default function RadarView({ q = '' }) {
                 <li key={`${e.t}-${e.id}-${e.type}`} className={e.side > 0 ? 'up' : e.side < 0 ? 'down' : 'flat'}>
                   <div className="rd-ev-h">
                     <time>{fmtClock(e.t)}</time>
+                    <MarketLogo id={e.id} ticker={e.ticker} size={13} />
                     <b>{e.ticker}</b>
                     <span className="rd-ev-title">{e.title}</span>
                   </div>

@@ -220,11 +220,12 @@ async function getClassicSpot() {
     return spotCache.payload;
   }
 
-  const [gc, dxy, brent, nq, sqXau] = await Promise.all([
+  const [gc, dxy, brent, nq, es, sqXau] = await Promise.all([
     fetchYahooChart('GC=F').catch(() => null),
     fetchYahooChart('DX-Y.NYB').catch(() => null),
     fetchYahooChart('BZ=F').catch(() => null),
     fetchYahooChart('NQ=F').catch(() => null),
+    fetchYahooChart('ES=F').catch(() => null),
     fetchSwissquoteXau(),
   ]);
 
@@ -254,10 +255,11 @@ async function getClassicSpot() {
   const payload = {
     updatedAt: now,
     markets: {
+      'spot-nq1': nq ? { ...nq, refPrice: nq.price, source: 'CME NQ=F' } : prev['spot-nq1'] || null,
+      'spot-es': es ? { ...es, refPrice: es.price, source: 'CME ES=F' } : prev['spot-es'] || null,
       'spot-xau': xauMarket || prev['spot-xau'] || null,
       'spot-dxy': dxy ? { ...dxy, refPrice: dxy.price, source: 'ICE DXY' } : prev['spot-dxy'] || null,
       'spot-brent': brent ? { ...brent, refPrice: brent.price, source: 'ICE BZ=F' } : prev['spot-brent'] || null,
-      'spot-nq1': nq ? { ...nq, refPrice: nq.price, source: 'CME NQ=F' } : prev['spot-nq1'] || null,
     },
   };
 

@@ -18,38 +18,39 @@ const BOOK_BAND = 0.003; // defter dengesi: mid ±%0.3
 const WINDOWS = [5, 15, 60];
 
 export const RADAR_MARKETS = [
-  { id: 'xyz100', coin: 'xyz:XYZ100', ticker: 'XYZ100', name: 'Nasdaq 100 (XYZ)', group: 'tech' },
-  { id: 'sp500', coin: 'xyz:SP500', ticker: 'SP500', name: 'S&P 500', group: 'tech' },
+  { id: 'xyz100', coin: 'xyz:XYZ100', ticker: 'XYZ100', name: 'Nasdaq 100 (XYZ)', group: 'core' },
+  { id: 'sp500', coin: 'xyz:SP500', ticker: 'SP500', name: 'S&P 500', group: 'core' },
+  { id: 'gold', coin: 'xyz:GOLD', ticker: 'GOLD', name: 'Ons Altın', group: 'core' },
+  { id: 'nvda', coin: 'xyz:NVDA', ticker: 'NVDA', name: 'Nvidia', group: 'tech' },
   { id: 'aapl', coin: 'xyz:AAPL', ticker: 'AAPL', name: 'Apple', group: 'tech' },
+  { id: 'msft', coin: 'xyz:MSFT', ticker: 'MSFT', name: 'Microsoft', group: 'tech' },
   { id: 'tsla', coin: 'xyz:TSLA', ticker: 'TSLA', name: 'Tesla', group: 'tech' },
   { id: 'amzn', coin: 'xyz:AMZN', ticker: 'AMZN', name: 'Amazon', group: 'tech' },
   { id: 'meta', coin: 'xyz:META', ticker: 'META', name: 'Meta', group: 'tech' },
   { id: 'googl', coin: 'xyz:GOOGL', ticker: 'GOOGL', name: 'Alphabet', group: 'tech' },
-  { id: 'nflx', coin: 'xyz:NFLX', ticker: 'NFLX', name: 'Netflix', group: 'tech' },
   { id: 'amd', coin: 'xyz:AMD', ticker: 'AMD', name: 'AMD', group: 'tech' },
+  { id: 'nflx', coin: 'xyz:NFLX', ticker: 'NFLX', name: 'Netflix', group: 'tech' },
   { id: 'mu', coin: 'xyz:MU', ticker: 'MU', name: 'Micron', group: 'tech' },
+  { id: 'pltr', coin: 'xyz:PLTR', ticker: 'PLTR', name: 'Palantir', group: 'tech' },
+  { id: 'asml', coin: 'xyz:ASML', ticker: 'ASML', name: 'ASML', group: 'tech' },
+  { id: 'intc', coin: 'xyz:INTC', ticker: 'INTC', name: 'Intel', group: 'tech' },
+  { id: 'crwd', coin: 'xyz:CRWD', ticker: 'CRWD', name: 'CrowdStrike', group: 'tech' },
+  { id: 'qcom', coin: 'xyz:QCOM', ticker: 'QCOM', name: 'Qualcomm', group: 'tech' },
   { id: 'spcx', coin: 'xyz:SPCX', ticker: 'SPCX', name: 'SpaceX', group: 'tech' },
   { id: 'ant', coin: 'xyz:ANT', ticker: 'ANT', name: 'Anthropic', group: 'tech' },
   { id: 'oai', coin: 'io:OAI', ticker: 'OAI', name: 'OpenAI', group: 'tech' },
-  { id: 'nvda', coin: 'xyz:NVDA', ticker: 'NVDA', name: 'Nvidia', group: 'tech' },
-  { id: 'intc', coin: 'xyz:INTC', ticker: 'INTC', name: 'Intel', group: 'tech' },
-  { id: 'asml', coin: 'xyz:ASML', ticker: 'ASML', name: 'ASML', group: 'tech' },
-  { id: 'pltr', coin: 'xyz:PLTR', ticker: 'PLTR', name: 'Palantir', group: 'tech' },
-  { id: 'crwd', coin: 'xyz:CRWD', ticker: 'CRWD', name: 'CrowdStrike', group: 'tech' },
-  { id: 'msft', coin: 'xyz:MSFT', ticker: 'MSFT', name: 'Microsoft', group: 'tech' },
-  { id: 'qcom', coin: 'xyz:QCOM', ticker: 'QCOM', name: 'Qualcomm', group: 'tech' },
-  { id: 'gold', coin: 'xyz:GOLD', ticker: 'GOLD', name: 'Gold', group: 'macro' },
-  { id: 'brent', coin: 'xyz:BRENTOIL', ticker: 'BRENT', name: 'Brent Oil', group: 'macro' },
-  { id: 'eur', coin: 'xyz:EUR', ticker: 'EURUSD', name: 'EUR / USD', group: 'macro' },
-  { id: 'gbp', coin: 'xyz:GBP', ticker: 'GBPUSD', name: 'GBP / USD', group: 'macro' },
-  { id: 'jpy', coin: 'xyz:JPY', ticker: 'USDJPY', name: 'USD / JPY', group: 'macro' },
-  { id: 'btc', coin: 'BTC', ticker: 'BTCUSD', name: 'Bitcoin', group: 'macro' },
-  { id: 'eth', coin: 'ETH', ticker: 'ETHUSD', name: 'Ethereum', group: 'macro' },
+  { id: 'btc', coin: 'BTC', ticker: 'BTCUSD', name: 'Bitcoin', group: 'other' },
+  { id: 'eth', coin: 'ETH', ticker: 'ETHUSD', name: 'Ethereum', group: 'other' },
+  { id: 'eur', coin: 'xyz:EUR', ticker: 'EURUSD', name: 'EUR / USD', group: 'other' },
+  { id: 'gbp', coin: 'xyz:GBP', ticker: 'GBPUSD', name: 'GBP / USD', group: 'other' },
+  { id: 'jpy', coin: 'xyz:JPY', ticker: 'USDJPY', name: 'USD / JPY', group: 'other' },
+  { id: 'brent', coin: 'xyz:BRENTOIL', ticker: 'BRENT', name: 'Brent Oil', group: 'other' },
 ];
 
 export const RADAR_GROUPS = [
-  { id: 'tech', title: 'US Tech, AI & Indices' },
-  { id: 'macro', title: 'Macro, FX & Crypto' },
+  { id: 'core', title: 'Öncelikli: Nasdaq · S&P 500 · Ons Altın', primary: true },
+  { id: 'tech', title: 'US Tech & AI', primary: true },
+  { id: 'other', title: 'Kripto, FX & Petrol (İkincil)', secondary: true },
 ];
 
 export const REGIMES = {
@@ -1184,6 +1185,8 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       out.push({
         id: g.id,
         title: g.title,
+        primary: Boolean(g.primary),
+        secondary: Boolean(g.secondary),
         n: rs.length,
         r15: count(15),
         r60: count(60),
@@ -1216,7 +1219,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
           ? "HL Perp CME'ye göre primli"
           : ndxVsSpot <= -8
           ? "HL Perp CME'ye göre iskontolu"
-          : "HL Perp CME ile uyumlu"
+          : 'HL Perp CME ile uyumlu'
         : ndxVsOracle != null
         ? ndxVsOracle >= 5
           ? 'Oracle üstü primli'
@@ -1225,7 +1228,27 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
           : 'Oracle ile uyumlu'
         : 'Referans bekleniyor';
 
-    // 2. Ons Altın: HL GOLD vs Spot XAUUSD & COMEX GC=F
+    // 2. S&P 500: HL SP500 vs SPX Oracle & CME ES1!
+    const sp = byRow.get('sp500');
+    const es = spot['spot-es'];
+    const spVsOracle = sp?.basisBps ?? null;
+    const spVsSpot = fin(sp?.px) && fin(es?.price) && es.price > 0 ? round(((sp.px - es.price) / es.price) * 1e4, 1) : null;
+    const spNote =
+      spVsSpot != null
+        ? spVsSpot >= 8
+          ? "HL Perp CME'ye göre primli"
+          : spVsSpot <= -8
+          ? "HL Perp CME'ye göre iskontolu"
+          : 'HL Perp CME ile uyumlu'
+        : spVsOracle != null
+        ? spVsOracle >= 5
+          ? 'Oracle üstü primli'
+          : spVsOracle <= -5
+          ? 'Oracle altı iskontolu'
+          : 'Oracle ile uyumlu'
+        : 'Referans bekleniyor';
+
+    // 3. Ons Altın: HL GOLD vs Spot XAUUSD & COMEX GC=F
     const gold = byRow.get('gold');
     const xau = spot['spot-xau'];
     const goldVsSpot = fin(gold?.px) && fin(xau?.price) && xau.price > 0 ? round(((gold.px - xau.price) / xau.price) * 1e4, 1) : null;
@@ -1240,34 +1263,16 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
           : 'Spot XAU ile uyumlu'
         : 'Spot XAU bekleniyor';
 
-    // 3. Brent Petrol: HL BRENT vs ICE Brent
-    const brent = byRow.get('brent');
-    const br = spot['spot-brent'];
-    const brVsSpot = fin(brent?.px) && fin(br?.price) && br.price > 0 ? round(((brent.px - br.price) / br.price) * 1e4, 1) : null;
-    const brVsUsd = fin(brent?.px) && fin(br?.price) ? round(brent.px - br.price, 2) : null;
-    const brNote =
-      brVsSpot != null
-        ? brVsSpot >= 10
-          ? "HL Perp ICE'e göre primli"
-          : brVsSpot <= -10
-          ? "HL Perp ICE'e göre iskontolu"
-          : 'ICE Brent ile uyumlu'
-        : 'ICE Brent bekleniyor';
-
-    // 4. Makro Dolar & BTC: DXY vs EURUSD & BTCUSD
+    // 4. Makro Bağlam: DXY & BTC (risk iştahı göstergesi)
     const dxy = spot['spot-dxy'];
-    const eur = byRow.get('eur');
     const btc = byRow.get('btc');
     const dxyChg1d = fin(dxy?.price) && fin(dxy?.prevClose) && dxy.prevClose > 0 ? dxy.price / dxy.prevClose - 1 : null;
-    const eurRet15 = eur?.w?.[15]?.ret ?? null;
     const btcRet15 = btc?.w?.[15]?.ret ?? null;
     const btcBias15 = btc?.bias?.[15]?.score ?? null;
-    let macroNote = 'Dolar dengede';
+    let macroNote = 'DXY yatay';
     if (dxyChg1d != null) {
-      if (dxyChg1d >= 0.002) macroNote = 'Güçlü DXY baskısı';
-      else if (dxyChg1d <= -0.002) macroNote = 'Zayıf DXY (risk destekli)';
-    } else if (eurRet15 != null) {
-      macroNote = eurRet15 >= 0.001 ? 'EUR güçlü → USD zayıf' : eurRet15 <= -0.001 ? 'EUR zayıf → USD baskısı' : 'FX yatay';
+      if (dxyChg1d >= 0.002) macroNote = 'DXY güçlü (Altın/Endeks baskılı)';
+      else if (dxyChg1d <= -0.002) macroNote = 'DXY zayıf (Altın/Endeks destekli)';
     }
     if (btcBias15 != null) {
       macroNote += btcBias15 >= 20 ? ' · BTC alıcılı' : btcBias15 <= -20 ? ' · BTC satıcılı' : ' · BTC nötr';
@@ -1276,8 +1281,10 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     return [
       {
         id: 'ndx',
+        marketId: 'xyz100',
         title: 'Nasdaq 100',
         kind: 'spread',
+        priority: true,
         perpLabel: 'HL XYZ100',
         perpPx: xyz?.px ?? null,
         refLabel: nq?.price != null ? 'CME NQ1!' : 'NDX Oracle',
@@ -1288,12 +1295,34 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         vsSpotUsd: fin(xyz?.px) && fin(nq?.price) ? round(xyz.px - nq.price, 2) : null,
         ret15: xyz?.w?.[15]?.ret ?? null,
         bias15: xyz?.bias?.[15]?.score ?? null,
+        verdict: xyz?.verdict ?? null,
         note: ndxNote,
       },
       {
+        id: 'sp500',
+        marketId: 'sp500',
+        title: 'S&P 500',
+        kind: 'spread',
+        priority: true,
+        perpLabel: 'HL SP500',
+        perpPx: sp?.px ?? null,
+        refLabel: es?.price != null ? 'CME ES1!' : 'SPX Oracle',
+        refPx: es?.price ?? sp?.oracle ?? null,
+        oraclePx: sp?.oracle ?? null,
+        vsOracleBps: spVsOracle,
+        vsSpotBps: spVsSpot,
+        vsSpotUsd: fin(sp?.px) && fin(es?.price) ? round(sp.px - es.price, 2) : null,
+        ret15: sp?.w?.[15]?.ret ?? null,
+        bias15: sp?.bias?.[15]?.score ?? null,
+        verdict: sp?.verdict ?? null,
+        note: spNote,
+      },
+      {
         id: 'gold',
+        marketId: 'gold',
         title: 'Ons Altın',
         kind: 'spread',
+        priority: true,
         perpLabel: 'HL GOLD',
         perpPx: gold?.px ?? null,
         refLabel: xau?.price != null ? 'Spot XAUUSD' : 'XAU Oracle',
@@ -1304,30 +1333,16 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         futBasisBps: goldFutBasis,
         ret15: gold?.w?.[15]?.ret ?? null,
         bias15: gold?.bias?.[15]?.score ?? null,
+        verdict: gold?.verdict ?? null,
         note: goldNote,
       },
       {
-        id: 'brent',
-        title: 'Brent Petrol',
-        kind: 'spread',
-        perpLabel: 'HL BRENT',
-        perpPx: brent?.px ?? null,
-        refLabel: br?.price != null ? 'ICE Brent' : 'Brent Oracle',
-        refPx: br?.price ?? brent?.oracle ?? null,
-        vsSpotBps: brVsSpot,
-        vsSpotUsd: brVsUsd,
-        ret15: brent?.w?.[15]?.ret ?? null,
-        bias15: brent?.bias?.[15]?.score ?? null,
-        note: brNote,
-      },
-      {
         id: 'macro',
-        title: 'Makro Dolar & BTC',
+        marketId: 'btc',
+        title: 'DXY & BTC (Bağlam)',
         kind: 'macro',
         dxyPx: dxy?.price ?? null,
         dxyChg1d,
-        eurPx: eur?.px ?? null,
-        eurRet15,
         btcPx: btc?.px ?? null,
         btcRet15,
         btcBias15,

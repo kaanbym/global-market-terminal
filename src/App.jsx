@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { GROUPS, LAYOUTS, MARKETS, THEMES, tradeUrl } from './markets.js';
 import RadarView from './Radar.jsx';
+import MarketLogo from './MarketLogo.jsx';
 import {
   addWatchCoin,
   getState,
@@ -182,7 +183,10 @@ function MarketPicker({ onClose }) {
                   onClose();
                 }}
               >
-                <span className="picker-ticker">{item.ticker}</span>
+                <span className="picker-ticker">
+                  <MarketLogo id={item.id} ticker={item.ticker} coin={item.coin} size={15} />
+                  <span>{item.ticker}</span>
+                </span>
                 <span className="picker-dex">{item.dexLabel}</span>
                 <span className="picker-name">{item.name}</span>
                 <span className="picker-kind">{added ? 'Eklendi' : item.kind === 'spot' ? 'Spot' : 'Perp'}</span>
@@ -271,23 +275,26 @@ function TableRow({ spec, st, now, wideMode, expanded, onToggleExpand }) {
         onClick={!wideMode && isPerp ? () => onToggleExpand(spec.id) : undefined}
       >
         <td className="ticker">
-          {!wideMode && isPerp ? <span className="exp-caret">{expanded ? '▼' : '▶'}</span> : null}
-          {spec.group === 'watch' ? (
-            <button
-              type="button"
-              className="remove"
-              aria-label={`Kaldır ${spec.ticker}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                removeWatchId(spec.id);
-              }}
-            >
-              ×
-            </button>
-          ) : null}
-          <a href={m.url} target="_blank" rel="noreferrer" title={m.tooltip} onClick={(e) => e.stopPropagation()}>
-            {spec.ticker}
-          </a>
+          <span className="tk-cell">
+            {!wideMode && isPerp ? <span className="exp-caret">{expanded ? '▼' : '▶'}</span> : null}
+            {spec.group === 'watch' ? (
+              <button
+                type="button"
+                className="remove"
+                aria-label={`Kaldır ${spec.ticker}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  removeWatchId(spec.id);
+                }}
+              >
+                ×
+              </button>
+            ) : null}
+            <MarketLogo id={spec.id} ticker={spec.ticker} coin={spec.coin} size={15} />
+            <a href={m.url} target="_blank" rel="noreferrer" title={m.tooltip} onClick={(e) => e.stopPropagation()}>
+              {spec.ticker}
+            </a>
+          </span>
         </td>
         <td className={`dex ${spec.dexLabel.toLowerCase()}`}>{spec.dexLabel}</td>
         <td className="name" title={m.tooltip}>
@@ -456,10 +463,13 @@ function BentoView({ visible, st, now }) {
                 return (
                   <a key={spec.id} href={m.url} target="_blank" rel="noreferrer" className={`bento-card ${dir}`}>
                     <div className="bento-top">
-                      <div>
-                        <div className="bento-ticker">{spec.ticker}</div>
-                        <div className="bento-name">
-                          {spec.name} · {spec.dexLabel}
+                      <div className="bento-head-l">
+                        <MarketLogo id={spec.id} ticker={spec.ticker} coin={spec.coin} size={22} />
+                        <div>
+                          <div className="bento-ticker">{spec.ticker}</div>
+                          <div className="bento-name">
+                            {spec.name} · {spec.dexLabel}
+                          </div>
                         </div>
                       </div>
                       <span className={`bento-pill ${dir}`}>{fmtPct(m.chg1d, 2)}</span>
@@ -519,9 +529,12 @@ function CockpitView({ visible, st, now, selectedId, onSelect }) {
                     className={`cockpit-item ${spec.id === sel.id ? 'active' : ''}`}
                     onClick={() => onSelect(spec.id)}
                   >
-                    <div>
-                      <div style={{ fontWeight: 700, color: 'var(--ticker)' }}>{spec.ticker}</div>
-                      <div style={{ fontSize: 11, color: 'var(--muted)' }}>{spec.name}</div>
+                    <div className="cockpit-item-l">
+                      <MarketLogo id={spec.id} ticker={spec.ticker} coin={spec.coin} size={18} />
+                      <div>
+                        <div style={{ fontWeight: 700, color: 'var(--ticker)' }}>{spec.ticker}</div>
+                        <div style={{ fontSize: 11, color: 'var(--muted)' }}>{spec.name}</div>
+                      </div>
                     </div>
                     <div style={{ textAlign: 'right', fontFamily: 'var(--font-mono)' }}>
                       <div style={{ fontWeight: 600 }}>{fmtPx(rm.mark)}</div>
@@ -540,7 +553,8 @@ function CockpitView({ visible, st, now, selectedId, onSelect }) {
       <div className="cockpit-detail">
         <div className="cockpit-hero">
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+              <MarketLogo id={sel.id} ticker={sel.ticker} coin={sel.coin} size={26} />
               <span style={{ fontSize: 22, fontWeight: 700, color: 'var(--ticker)' }}>{sel.ticker}</span>
               <span className="gbadge">{sel.dexLabel}</span>
               <span style={{ color: 'var(--muted)', fontSize: 13 }}>{sel.name}</span>
@@ -676,7 +690,8 @@ function ColumnsView({ visible, st, now }) {
         {visible.slice(0, 14).map((spec) => {
           const m = computeRowMetrics(spec, st, now);
           return (
-            <span key={spec.id}>
+            <span key={spec.id} className="tape-item">
+              <MarketLogo id={spec.id} ticker={spec.ticker} coin={spec.coin} size={13} />
               <strong>{spec.ticker}</strong> {fmtPx(m.mark)}{' '}
               <span className={`num ${dirClass(m.chg1d)}`}>{fmtPct(m.chg1d, 2)}</span>
             </span>
@@ -697,14 +712,17 @@ function ColumnsView({ visible, st, now }) {
                 const m = computeRowMetrics(spec, st, now);
                 return (
                   <a key={spec.id} href={m.url} target="_blank" rel="noreferrer" className="col-row">
-                    <div>
-                      <div style={{ fontWeight: 700, color: 'var(--ticker)', fontFamily: 'var(--font-mono)' }}>
-                        {spec.ticker}{' '}
-                        <span style={{ fontSize: 10, color: 'var(--muted)', fontWeight: 400 }}>{spec.dexLabel}</span>
-                      </div>
-                      <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                        {spec.name}
-                        {spec.kind === 'perp' ? ` · Fund ${fmtPct(m.fundApr, 1)}` : ''}
+                    <div className="col-row-l">
+                      <MarketLogo id={spec.id} ticker={spec.ticker} coin={spec.coin} size={18} />
+                      <div>
+                        <div style={{ fontWeight: 700, color: 'var(--ticker)', fontFamily: 'var(--font-mono)' }}>
+                          {spec.ticker}{' '}
+                          <span style={{ fontSize: 10, color: 'var(--muted)', fontWeight: 400 }}>{spec.dexLabel}</span>
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                          {spec.name}
+                          {spec.kind === 'perp' ? ` · Fund ${fmtPct(m.fundApr, 1)}` : ''}
+                        </div>
                       </div>
                     </div>
                     <div style={{ textAlign: 'right', fontFamily: 'var(--font-mono)' }}>
@@ -740,14 +758,14 @@ export default function App() {
   const [grid, setGrid] = useState(() => readPref('mt-grid', '1') !== '0');
   const [filter, setFilter] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [expandedId, setExpandedId] = useState('nvda');
-  const [selectedId, setSelectedId] = useState('nvda');
+  const [expandedId, setExpandedId] = useState('xyz100');
+  const [selectedId, setSelectedId] = useState('xyz100');
   const [collapsed, setCollapsed] = useState(() => {
     try {
       const raw = localStorage.getItem('mt-collapsed');
-      return raw ? new Set(JSON.parse(raw)) : new Set();
+      return raw ? new Set(JSON.parse(raw)) : new Set(['other']);
     } catch {
-      return new Set();
+      return new Set(['other']);
     }
   });
 
@@ -864,7 +882,7 @@ export default function App() {
             <input
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              placeholder="Ara: NVDA, BTC, XAUUSD, NQ1!..."
+              placeholder="Ara: XYZ100, SP500, GOLD, XAUUSD, NVDA..."
               spellCheck={false}
               aria-label="Piyasa filtrele"
             />
@@ -1058,8 +1076,8 @@ export default function App() {
 
         <footer>
           Hyperliquid verileri canlı olarak <code>wss://api.hyperliquid.xyz/ws</code> ve{' '}
-          <code>https://api.hyperliquid.xyz/info</code> üzerinden; klasik spot/vadeli verileri (XAU/USD, DXY, Brent,
-          NQ1!) <code>/api/spot</code> üzerinden anlık çekilir. 60m ve 240m Funding verileri Hyperliquid{' '}
+          <code>https://api.hyperliquid.xyz/info</code> üzerinden; klasik spot/vadeli verileri (NQ1!, ES1!, XAU/USD,
+          DXY) <code>/api/spot</code> üzerinden anlık çekilir. 60m ve 240m Funding verileri Hyperliquid{' '}
           <code>fundingHistory</code> ile ilk açılışta dolar; 15m/30m Funding ve 15m/30m/60m/240m OI değişimleri
           sunucu + tarayıcı 1 dakikalık snapshot birikimiyle anlık hesaplanır.
         </footer>
