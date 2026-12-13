@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRadar } from './radar/engine.mjs';
 import { buildCommentaryEntry, polishWithGeminiIfConfigured } from './radar/commentary.mjs';
+import { createAuthManager } from './radar/auth.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, 'dist');
@@ -205,6 +206,33 @@ const radarClients = new Set();
 const orderbookClients = new Set();
 const xyzClients = new Set();
 const commentaryClients = new Set();
+
+// ── Erişim Kontrolü, Online Takibi ve Sessiz Kesinti (Stealth Cut) ──
+const sseBySid = new Map(); // sid -> Set<res>
+function registerSse(sid, res) {
+  if (!sid) return () => {};
+  let set = sseBySid.get(sid);
+  if (!set) {
+    set = new Set();
+    sseBySid.set(sid, set);
+  }
+  set.add(res);
+  return () => {
+    set.delete(res);
+    if (set.size === 0) sseBySid.delete(sid);
+  };
+}
+function kickSseForSid(sid) {
+  const set = sseBySid.get(sid);
+  if (!set) return;
+  for (const r of Array.from(set)) {
+    try {
+      r.end();
+    } catch {}
+  }
+  sseBySid.delete(sid);
+}
+const auth = createAuthManager({ dataDir: DATA_DIR, onKickSession: kickSseForSid });
 
 // ── 5 Dakikalık Canlı Piyasa Yorum Akışı (Otomatik + Acil Kırılım) ──
 const COMMENTARY_INTERVAL_MS = 5 * 60_000;
@@ -625,6 +653,165 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ── Auth Endpoints (herkese açık) ──
+  const sendJson = (status, obj, extraHeaders = {}) => {
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
+    });
+    res.end(JSON.stringify(obj));
+  };
+
+  if (url.pathname === '/api/auth/me' && req.method === 'GET') {
+    const chk = auth.getSession(req, { touch: true });
+    if (!chk.ok) {
+      if (chk.reason === 'stealth_cut') {
+        sendJson(503, { ok: false, serviceUnavailable: true, code: 'HL-FEED-503' });
+        return;
+      }
+      sendJson(200, { authenticated: false });
+      return;
+    }
+    const s = chk.session;
+    const counts = s.role === 'admin' ? auth.getOnlineCounts() : null;
+    sendJson(200, {
+      authenticated: true,
+      role: s.role,
+      label: s.codeLabel,
+      counts,
+    });
+    return;
+  }
+
+  if (url.pathname === '/api/auth/login' && req.method === 'POST') {
+    try {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw || '{}');
+      const r = auth.attemptLogin(req, body.password);
+      if (!r.ok) {
+        sendJson(r.status || 401, {
+          ok: false,
+          serviceUnavailable: Boolean(r.serviceUnavailable),
+          error: r.error,
+        });
+        return;
+      }
+      const counts = r.session.role === 'admin' ? auth.getOnlineCounts() : null;
+      sendJson(
+        200,
+        {
+          ok: true,
+          authenticated: true,
+          role: r.session.role,
+          label: r.session.codeLabel,
+          counts,
+        },
+        { 'Set-Cookie': r.setCookie }
+      );
+    } catch {
+      sendJson(400, { ok: false, error: 'Geçersiz istek.' });
+    }
+    return;
+  }
+
+  if (url.pathname === '/api/auth/logout' && req.method === 'POST') {
+    const r = auth.logout(req);
+    sendJson(200, { ok: true }, { 'Set-Cookie': r.setCookie });
+    return;
+  }
+
+  if (url.pathname === '/api/auth/ping' && req.method === 'POST') {
+    let tab = null;
+    try {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw || '{}');
+      tab = body?.tab || null;
+    } catch {}
+    const chk = auth.getSession(req, { touch: true, tab });
+    if (!chk.ok) {
+      if (chk.reason === 'stealth_cut') {
+        sendJson(503, { ok: false, serviceUnavailable: true, code: 'HL-FEED-503' });
+        return;
+      }
+      sendJson(401, { ok: false, unauthorized: true });
+      return;
+    }
+    const counts = chk.session.role === 'admin' ? auth.getOnlineCounts() : null;
+    sendJson(200, { ok: true, role: chk.session.role, counts });
+    return;
+  }
+
+  // ── Tüm diğer /api/* uç noktaları oturum zorunludur ──
+  let authSession = null;
+  if (url.pathname.startsWith('/api/')) {
+    const chk = auth.getSession(req, { touch: false });
+    if (!chk.ok) {
+      if (chk.reason === 'stealth_cut') {
+        sendJson(503, { ok: false, serviceUnavailable: true, code: 'HL-FEED-503' });
+        return;
+      }
+      sendJson(401, { ok: false, unauthorized: true });
+      return;
+    }
+    authSession = chk.session;
+  }
+
+  // ── Yönetici (Admin) Uç Noktaları ──
+  if (url.pathname.startsWith('/api/admin/')) {
+    if (!authSession || authSession.role !== 'admin') {
+      sendJson(403, { ok: false, error: 'Yetkisiz erişim.' });
+      return;
+    }
+    if (url.pathname === '/api/admin/overview' && req.method === 'GET') {
+      sendJson(200, auth.adminOverview());
+      return;
+    }
+    try {
+      const raw = await readBody(req);
+      const body = raw ? JSON.parse(raw) : {};
+      if (url.pathname === '/api/admin/stealth-global' && req.method === 'POST') {
+        sendJson(200, { ok: true, overview: auth.setGlobalStealthCut(body.enabled) });
+        return;
+      }
+      if (url.pathname === '/api/admin/code/create' && req.method === 'POST') {
+        const r = auth.createGuestCode(body);
+        sendJson(r.error ? 400 : 200, r);
+        return;
+      }
+      if (url.pathname === '/api/admin/code/update' && req.method === 'POST') {
+        const r = auth.updateGuestCode(body);
+        sendJson(r.error ? 400 : 200, r);
+        return;
+      }
+      if (url.pathname === '/api/admin/code/delete' && req.method === 'POST') {
+        const r = auth.deleteGuestCode(body.id);
+        sendJson(r.error ? 400 : 200, r);
+        return;
+      }
+      if (url.pathname === '/api/admin/session/stealth' && req.method === 'POST') {
+        const r = auth.setSessionStealthCut(body.sid, body.enabled);
+        sendJson(r.error ? 400 : 200, r);
+        return;
+      }
+      if (url.pathname === '/api/admin/session/revoke' && req.method === 'POST') {
+        const r = auth.revokeSession(body.sid);
+        sendJson(r.error ? 400 : 200, r);
+        return;
+      }
+      if (url.pathname === '/api/admin/password' && req.method === 'POST') {
+        const r = auth.changeAdminPassword(body.newPassword);
+        sendJson(r.error ? 400 : 200, r);
+        return;
+      }
+    } catch {
+      sendJson(400, { ok: false, error: 'Geçersiz istek.' });
+      return;
+    }
+    sendJson(404, { ok: false, error: 'Bilinmeyen yönetici işlemi.' });
+    return;
+  }
+
   if (url.pathname === '/api/bootstrap') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(
@@ -749,7 +936,11 @@ const server = http.createServer(async (req, res) => {
     });
     res.write(`retry: 3000\ndata: ${JSON.stringify(radar.snapshot())}\n\n`);
     radarClients.add(res);
-    const cleanup = () => radarClients.delete(res);
+    const unreg = registerSse(authSession?.sid, res);
+    const cleanup = () => {
+      radarClients.delete(res);
+      unreg();
+    };
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
@@ -771,7 +962,11 @@ const server = http.createServer(async (req, res) => {
     });
     res.write(`retry: 3000\ndata: ${JSON.stringify(radar.orderbookSnapshot())}\n\n`);
     orderbookClients.add(res);
-    const cleanup = () => orderbookClients.delete(res);
+    const unreg = registerSse(authSession?.sid, res);
+    const cleanup = () => {
+      orderbookClients.delete(res);
+      unreg();
+    };
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
@@ -794,7 +989,11 @@ const server = http.createServer(async (req, res) => {
     const snap = radar.xyz100Snapshot();
     if (snap) res.write(`retry: 3000\ndata: ${JSON.stringify(snap)}\n\n`);
     xyzClients.add(res);
-    const cleanup = () => xyzClients.delete(res);
+    const unreg = registerSse(authSession?.sid, res);
+    const cleanup = () => {
+      xyzClients.delete(res);
+      unreg();
+    };
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
@@ -833,7 +1032,11 @@ const server = http.createServer(async (req, res) => {
     }
     res.write(`retry: 3000\ndata: ${JSON.stringify(commentaryPayload())}\n\n`);
     commentaryClients.add(res);
-    const cleanup = () => commentaryClients.delete(res);
+    const unreg = registerSse(authSession?.sid, res);
+    const cleanup = () => {
+      commentaryClients.delete(res);
+      unreg();
+    };
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);

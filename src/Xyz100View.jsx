@@ -195,6 +195,60 @@ function CandleChart({ series, tf, vwap, currentPx, nearSup, nearRes, tfWall, sh
   const yTicks = [0, 0.33, 0.66, 1].map((f) => maxP - f * spanP);
   const xTicks = [0, Math.floor(bars.length * 0.25), Math.floor(bars.length * 0.5), Math.floor(bars.length * 0.75), bars.length - 1];
 
+  // Yatay çizgiler (mumların arkasında) + çakışmayan etiket pill'leri (mumların önünde)
+  const overlayLines = [];
+  const leftLabels = [];
+  const rightLabels = [];
+  const inRange = (p) => fin(p) && p >= minP && p <= maxP;
+
+  if (!isHigherTf && inRange(vwap)) {
+    const y = yAt(vwap);
+    overlayLines.push({ key: 'vwap', y, stroke: 'var(--accent)', w: 1.2, dash: '5 3', op: 0.9 });
+    leftLabels.push({ key: 'vwap', y: y + 9, text: `VWAP ${fmtPx(vwap)}`, fill: 'var(--accent)' });
+  }
+  if (showWalls && isHigherTf && inRange(pocPx)) {
+    const y = yAt(pocPx);
+    overlayLines.push({ key: 'poc', y, stroke: 'var(--accent)', w: 1.1, dash: '4 3', op: 0.9 });
+    leftLabels.push({ key: 'poc', y: y - 3, text: `${tfLabel.toUpperCase()} POC ${fmtPx(pocPx)}`, fill: 'var(--accent)' });
+  }
+  if (showWalls && inRange(structRes?.px) && (!activeBookRes || Math.abs(structRes.px - activeBookRes.px) > spanP * 0.04)) {
+    const y = yAt(structRes.px);
+    overlayLines.push({ key: 'sres', y, stroke: 'var(--down)', w: 1, dash: '6 3', op: 0.55 });
+    leftLabels.push({ key: 'sres', y: y + 9, text: `${tfLabel.toUpperCase()} YAPI DİRENÇ ${fmtPx(structRes.px)}`, fill: 'var(--down)' });
+  }
+  if (showWalls && inRange(structSup?.px) && (!activeBookSup || Math.abs(structSup.px - activeBookSup.px) > spanP * 0.04)) {
+    const y = yAt(structSup.px);
+    overlayLines.push({ key: 'ssup', y, stroke: 'var(--up)', w: 1, dash: '6 3', op: 0.55 });
+    leftLabels.push({ key: 'ssup', y: y - 3, text: `${tfLabel.toUpperCase()} YAPI DESTEK ${fmtPx(structSup.px)}`, fill: 'var(--up)' });
+  }
+  if (showWalls && inRange(activeBookRes?.px)) {
+    const y = yAt(activeBookRes.px);
+    overlayLines.push({ key: 'bres', y, stroke: 'var(--down)', w: 1.15, dash: '3 2', op: 0.95 });
+    rightLabels.push({ key: 'bres', y: y - 3, text: `DİRENÇ DUVARI ${fmtPx(activeBookRes.px)} (${fmtCompact(activeBookRes.usd)})`, fill: 'var(--down)' });
+  }
+  if (showWalls && inRange(activeBookSup?.px)) {
+    const y = yAt(activeBookSup.px);
+    overlayLines.push({ key: 'bsup', y, stroke: 'var(--up)', w: 1.15, dash: '3 2', op: 0.95 });
+    rightLabels.push({ key: 'bsup', y: y + 9, text: `DESTEK DUVARI ${fmtPx(activeBookSup.px)} (${fmtCompact(activeBookSup.usd)})`, fill: 'var(--up)' });
+  }
+
+  const deoverlap = (items) => {
+    const minY = padT + 10;
+    const maxY = padT + priceH - 3;
+    const gap = 13;
+    const sorted = [...items].sort((a, b) => a.y - b.y).map((it) => ({ ...it, y: Math.max(minY, Math.min(maxY, it.y)) }));
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i].y - sorted[i - 1].y < gap) sorted[i].y = sorted[i - 1].y + gap;
+    }
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      if (sorted[i].y > maxY) sorted[i].y = maxY;
+      if (i > 0 && sorted[i].y - sorted[i - 1].y < gap) sorted[i - 1].y = Math.max(minY, sorted[i].y - gap);
+    }
+    return sorted;
+  };
+  const placedLeft = deoverlap(leftLabels);
+  const placedRight = deoverlap(rightLabels);
+
   return (
     <div className="xyz-chart-box">
       <div className="xyz-chart-ohlc">
@@ -241,59 +295,20 @@ function CandleChart({ series, tf, vwap, currentPx, nearSup, nearRes, tfWall, sh
           );
         })}
 
-        {/* Gün İçi VWAP veya Yüksek TF Hacim POC çizgisi */}
-        {!isHigherTf && fin(vwap) && vwap >= minP && vwap <= maxP ? (
-          <g>
-            <line x1={padL} x2={padL + plotW} y1={yAt(vwap)} y2={yAt(vwap)} stroke="var(--accent)" strokeWidth="1.2" strokeDasharray="5 3" />
-            <text x={padL + 6} y={yAt(vwap) + 10} fill="var(--accent)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
-              VWAP {fmtPx(vwap)}
-            </text>
-          </g>
-        ) : null}
-        {showWalls && isHigherTf && fin(pocPx) && pocPx >= minP && pocPx <= maxP ? (
-          <g>
-            <line x1={padL} x2={padL + plotW} y1={yAt(pocPx)} y2={yAt(pocPx)} stroke="var(--accent)" strokeWidth="1.1" strokeDasharray="4 3" />
-            <text x={padL + 6} y={yAt(pocPx) - 3} fill="var(--accent)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
-              {tfLabel.toUpperCase()} POC {fmtPx(pocPx)}
-            </text>
-          </g>
-        ) : null}
-
-        {/* Yapısal TF Duvarları (15dk–1G) */}
-        {showWalls && fin(structRes?.px) && structRes.px >= minP && structRes.px <= maxP && (!activeBookRes || Math.abs(structRes.px - activeBookRes.px) > spanP * 0.04) ? (
-          <g>
-            <line x1={padL} x2={padL + plotW} y1={yAt(structRes.px)} y2={yAt(structRes.px)} stroke="var(--down)" strokeOpacity="0.55" strokeWidth="1" strokeDasharray="6 3" />
-            <text x={padL + 6} y={yAt(structRes.px) + 9} fill="var(--down)" fillOpacity="0.85" fontSize="8" fontWeight="700" fontFamily="var(--font-mono)">
-              {tfLabel.toUpperCase()} YAPI DİRENÇ {fmtPx(structRes.px)}
-            </text>
-          </g>
-        ) : null}
-        {showWalls && fin(structSup?.px) && structSup.px >= minP && structSup.px <= maxP && (!activeBookSup || Math.abs(structSup.px - activeBookSup.px) > spanP * 0.04) ? (
-          <g>
-            <line x1={padL} x2={padL + plotW} y1={yAt(structSup.px)} y2={yAt(structSup.px)} stroke="var(--up)" strokeOpacity="0.55" strokeWidth="1" strokeDasharray="6 3" />
-            <text x={padL + 6} y={yAt(structSup.px) - 3} fill="var(--up)" fillOpacity="0.85" fontSize="8" fontWeight="700" fontFamily="var(--font-mono)">
-              {tfLabel.toUpperCase()} YAPI DESTEK {fmtPx(structSup.px)}
-            </text>
-          </g>
-        ) : null}
-
-        {/* Canlı Emir Defteri Duvarları */}
-        {showWalls && fin(activeBookRes?.px) && activeBookRes.px >= minP && activeBookRes.px <= maxP ? (
-          <g>
-            <line x1={padL} x2={padL + plotW} y1={yAt(activeBookRes.px)} y2={yAt(activeBookRes.px)} stroke="var(--down)" strokeWidth="1.15" strokeDasharray="3 2" />
-            <text x={padL + plotW - 4} y={yAt(activeBookRes.px) - 3} textAnchor="end" fill="var(--down)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
-              DİRENÇ DUVARI {fmtPx(activeBookRes.px)} ({fmtCompact(activeBookRes.usd)})
-            </text>
-          </g>
-        ) : null}
-        {showWalls && fin(activeBookSup?.px) && activeBookSup.px >= minP && activeBookSup.px <= maxP ? (
-          <g>
-            <line x1={padL} x2={padL + plotW} y1={yAt(activeBookSup.px)} y2={yAt(activeBookSup.px)} stroke="var(--up)" strokeWidth="1.15" strokeDasharray="3 2" />
-            <text x={padL + plotW - 4} y={yAt(activeBookSup.px) + 9} textAnchor="end" fill="var(--up)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
-              DESTEK DUVARI {fmtPx(activeBookSup.px)} ({fmtCompact(activeBookSup.usd)})
-            </text>
-          </g>
-        ) : null}
+        {/* Duvar, Yapı ve POC yatay çizgileri */}
+        {overlayLines.map((ln) => (
+          <line
+            key={ln.key}
+            x1={padL}
+            x2={padL + plotW}
+            y1={ln.y}
+            y2={ln.y}
+            stroke={ln.stroke}
+            strokeOpacity={ln.op}
+            strokeWidth={ln.w}
+            strokeDasharray={ln.dash}
+          />
+        ))}
 
         {/* Hacim çubukları */}
         <line x1={padL} x2={padL + plotW} y1={padT + priceH + 3} y2={padT + priceH + 3} stroke="var(--border)" />
@@ -338,6 +353,30 @@ function CandleChart({ series, tf, vwap, currentPx, nearSup, nearRes, tfWall, sh
         {e21Path ? <path d={e21Path} fill="none" stroke="var(--blue)" strokeWidth="1.25" strokeOpacity="0.85" /> : null}
         {e9Path ? <path d={e9Path} fill="none" stroke="var(--warn)" strokeWidth="1.35" strokeOpacity="0.92" /> : null}
 
+        {/* Çakışmayan Duvar / POC Etiketleri (mumların üzerinde, koyu zeminli) */}
+        {placedLeft.map((lb) => {
+          const w = lb.text.length * 5.05 + 8;
+          return (
+            <g key={`ll-${lb.key}`}>
+              <rect x={padL + 3} y={lb.y - 8.5} width={w} height={11} rx="2" fill="var(--bg)" fillOpacity="0.86" />
+              <text x={padL + 7} y={lb.y} fill={lb.fill} fontSize="8" fontWeight="700" fontFamily="var(--font-mono)">
+                {lb.text}
+              </text>
+            </g>
+          );
+        })}
+        {placedRight.map((lb) => {
+          const w = lb.text.length * 5.05 + 8;
+          return (
+            <g key={`rl-${lb.key}`}>
+              <rect x={padL + plotW - w - 2} y={lb.y - 8.5} width={w} height={11} rx="2" fill="var(--bg)" fillOpacity="0.86" />
+              <text x={padL + plotW - 6} y={lb.y} textAnchor="end" fill={lb.fill} fontSize="8" fontWeight="700" fontFamily="var(--font-mono)">
+                {lb.text}
+              </text>
+            </g>
+          );
+        })}
+
         {/* Anlık fiyat çizgisi */}
         {fin(currentPx) && currentPx >= minP && currentPx <= maxP ? (
           <g>
@@ -351,7 +390,15 @@ function CandleChart({ series, tf, vwap, currentPx, nearSup, nearRes, tfWall, sh
 
         {/* Zaman ekseni */}
         {xTicks.map((idx, k) => (
-          <text key={k} x={xAt(idx)} y={H - 5} textAnchor="middle" fill="var(--muted)" fontSize="9" fontFamily="var(--font-mono)">
+          <text
+            key={k}
+            x={k === 0 ? padL : k === xTicks.length - 1 ? padL + plotW : xAt(idx)}
+            y={H - 5}
+            textAnchor={k === 0 ? 'start' : k === xTicks.length - 1 ? 'end' : 'middle'}
+            fill="var(--muted)"
+            fontSize="9"
+            fontFamily="var(--font-mono)"
+          >
             {fmtBarTime(bars[idx]?.t, tf)}
           </text>
         ))}

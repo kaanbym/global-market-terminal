@@ -6,6 +6,7 @@ import OrderbookView from './OrderbookView.jsx';
 import Xyz100View from './Xyz100View.jsx';
 import CommentaryView from './CommentaryView.jsx';
 import MarketLogo from './MarketLogo.jsx';
+import { AdminPanelModal, LoginScreen, StealthOutageScreen } from './AuthGate.jsx';
 import {
   addWatchCoin,
   getState,
@@ -755,7 +756,7 @@ function ColumnsView({ visible, st, now }) {
   );
 }
 
-export default function App() {
+function TerminalApp({ auth, onLogout, onOpenAdmin, onTabChange }) {
   useStoreTick();
   const now = useClock();
   const st = getState();
@@ -790,6 +791,10 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
     writePref('mt-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (onTabChange) onTabChange(layout);
+  }, [layout, onTabChange]);
 
   const setLayoutPref = (id) => {
     setLayout(id);
@@ -979,6 +984,21 @@ export default function App() {
                 </button>
               ))}
             </div>
+
+            {auth?.role === 'admin' ? (
+              <button
+                type="button"
+                className="textbtn adm-hdr-btn"
+                onClick={onOpenAdmin}
+                title="Erişim şifreleri, sessiz kesinti ve canlı online kullanıcılar"
+              >
+                <span className="adm-hdr-dot" />
+                <span>{auth.counts?.onlineGuests ?? 0} Online · Yönetim</span>
+              </button>
+            ) : null}
+            <button type="button" className="textbtn" onClick={onLogout} title="Oturumu kapat">
+              Çıkış
+            </button>
           </div>
         </div>
       </header>
@@ -1115,5 +1135,137 @@ export default function App() {
         ) : null}
       </main>
     </div>
+  );
+}
+
+export default function App() {
+  const [auth, setAuth] = useState({ status: 'checking', role: null, label: '', counts: null });
+  const [adminOpen, setAdminOpen] = useState(false);
+  const tabRef = useRef('radar');
+
+  // Tema tercihini giriş/503 ekranında da hemen uygula
+  useEffect(() => {
+    const raw = readPref('mt-theme', 'terminal');
+    const map = { fintech: 'pro', quant: 'pro', paper: 'light' };
+    const norm = map[raw] || raw;
+    document.documentElement.setAttribute('data-theme', THEMES.some((t) => t.id === norm) ? norm : 'terminal');
+  }, []);
+
+  async function checkMe() {
+    try {
+      const res = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store' });
+      const d = await res.json().catch(() => ({}));
+      if (res.status === 503 || d.serviceUnavailable) {
+        setAuth({ status: 'outage', role: null, label: '', counts: null });
+        return;
+      }
+      if (d.authenticated) {
+        setAuth({ status: 'authenticated', role: d.role, label: d.label || '', counts: d.counts || null });
+      } else {
+        setAuth({ status: 'unauthenticated', role: null, label: '', counts: null });
+      }
+    } catch {
+      setAuth({ status: 'unauthenticated', role: null, label: '', counts: null });
+    }
+  }
+
+  useEffect(() => {
+    checkMe();
+  }, []);
+
+  // Canlı online takibi + sessiz kesinti (503) / şifre düşürme kontrolü (10 sn heartbeat)
+  useEffect(() => {
+    if (auth.status !== 'authenticated') return undefined;
+    let alive = true;
+    async function ping() {
+      try {
+        const res = await fetch('/api/auth/ping', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ tab: tabRef.current }),
+        });
+        if (!alive) return;
+        if (res.status === 503) {
+          setAdminOpen(false);
+          setAuth({ status: 'outage', role: null, label: '', counts: null });
+          return;
+        }
+        if (res.status === 401) {
+          setAdminOpen(false);
+          setAuth({ status: 'unauthenticated', role: null, label: '', counts: null });
+          return;
+        }
+        const d = await res.json().catch(() => ({}));
+        if (d.counts && alive) {
+          setAuth((prev) => (prev.status === 'authenticated' ? { ...prev, counts: d.counts } : prev));
+        }
+      } catch {
+        /* ağ geçici kesintisinde ekranı hemen düşürme */
+      }
+    }
+    const id = window.setInterval(ping, 10_000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [auth.status]);
+
+  async function handleLogout() {
+    setAdminOpen(false);
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch {}
+    setAuth({ status: 'unauthenticated', role: null, label: '', counts: null });
+  }
+
+  if (auth.status === 'checking') {
+    return (
+      <div className="auth-shell">
+        <div className="dim" style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}>
+          Terminal oturumu doğrulanıyor...
+        </div>
+      </div>
+    );
+  }
+
+  if (auth.status === 'outage') {
+    return <StealthOutageScreen onRetry={checkMe} />;
+  }
+
+  if (auth.status !== 'authenticated') {
+    return (
+      <LoginScreen
+        onLoggedIn={(d) =>
+          setAuth({
+            status: 'authenticated',
+            role: d.role,
+            label: d.label || '',
+            counts: d.counts || null,
+          })
+        }
+      />
+    );
+  }
+
+  return (
+    <>
+      <TerminalApp
+        auth={auth}
+        onLogout={handleLogout}
+        onOpenAdmin={() => setAdminOpen(true)}
+        onTabChange={(t) => {
+          tabRef.current = t;
+        }}
+      />
+      {adminOpen && auth.role === 'admin' ? (
+        <AdminPanelModal
+          onClose={() => setAdminOpen(false)}
+          onCountsChange={(counts) =>
+            setAuth((prev) => (prev.status === 'authenticated' ? { ...prev, counts } : prev))
+          }
+        />
+      ) : null}
+    </>
   );
 }
