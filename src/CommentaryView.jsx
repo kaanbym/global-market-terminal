@@ -166,12 +166,14 @@ export default function CommentaryView() {
     }
   };
 
-  const handleCopy = async (item) => {
+  const handleCopy = async (item, mode = 'full') => {
     if (!item) return;
+    const key = `${item.id}:${mode}`;
     try {
-      await navigator.clipboard.writeText(item.shareText || item.text);
-      setCopiedId(item.id);
-      window.setTimeout(() => setCopiedId((cur) => (cur === item.id ? null : cur)), 1800);
+      const txt = mode === 'x' ? item.xPost || item.text.slice(0, 275) : item.shareText || item.text;
+      await navigator.clipboard.writeText(txt);
+      setCopiedId(key);
+      window.setTimeout(() => setCopiedId((cur) => (cur === key ? null : cur)), 1800);
     } catch {}
   };
 
@@ -197,12 +199,23 @@ export default function CommentaryView() {
           OTOMATİK YORUM · 5 DK'DA BİR
         </span>
         <span className="sep">·</span>
-        <span className="dim" style={{ fontSize: 11 }}>
-          Sonraki otomatik yorum: <b style={{ color: 'var(--text)' }}>{fmtCountdown(nextInMs)}</b>
+        <span
+          className={`rd-pill ${data.aiEnabled ? 'up' : 'flat'}`}
+          title={
+            data.aiEnabled
+              ? 'Gemini Flash API bağlı — her 5dk yorum yapay zeka ile doğal dilde üretiliyor'
+              : 'Render ortam değişkenlerine GEMINI_API_KEY eklendiğinde Gemini Flash AI otomatik devreye girer'
+          }
+        >
+          {data.aiEnabled ? '✨ GEMINI FLASH AKTİF' : 'YEREL MOTOR'}
         </span>
         <span className="sep">·</span>
         <span className="dim" style={{ fontSize: 11 }}>
-          Toplam <b>{data.count}</b> bülten
+          Sonraki: <b style={{ color: 'var(--text)' }}>{fmtCountdown(nextInMs)}</b>
+        </span>
+        <span className="sep">·</span>
+        <span className="dim" style={{ fontSize: 11 }}>
+          <b>{data.count}</b> bülten
         </span>
 
         <span className="rd-spacer" />
@@ -249,18 +262,26 @@ export default function CommentaryView() {
               <div className="cm-head-left">
                 <span className={`rd-pill ${latest.tone}`}>{latest.mood}</span>
                 <span className={`rd-pill ${kindBadge(latest.kind).cls}`}>{kindBadge(latest.kind).txt}</span>
-                {latest.ai ? <span className="rd-pill flat">AI</span> : null}
+                {latest.ai ? <span className="rd-pill up">✨ Gemini AI</span> : null}
                 {latest.triggerReason ? <span className="cm-trigger">{latest.triggerReason}</span> : null}
               </div>
               <div className="cm-head-right">
                 <span className="dim">{fmtTrTime(latest.t)} TRT</span>
                 <button
                   type="button"
-                  className={`textbtn ${copiedId === latest.id ? 'on' : ''}`}
-                  onClick={() => handleCopy(latest)}
-                  title="X (Twitter) veya Telegram'a yapıştırmak için kopyala"
+                  className={`textbtn ${copiedId === `${latest.id}:x` ? 'on' : ''}`}
+                  onClick={() => handleCopy(latest, 'x')}
+                  title={latest.xPost || '280 karakterlik X özeti kopyala'}
                 >
-                  {copiedId === latest.id ? '✓ Kopyalandı' : 'Kopyala (X / TG)'}
+                  {copiedId === `${latest.id}:x` ? '✓ X Kopyalandı' : 'X (280 kr)'}
+                </button>
+                <button
+                  type="button"
+                  className={`textbtn ${copiedId === `${latest.id}:full` ? 'on' : ''}`}
+                  onClick={() => handleCopy(latest, 'full')}
+                  title="Tam paragrafı Telegram veya X için kopyala"
+                >
+                  {copiedId === `${latest.id}:full` ? '✓ Kopyalandı' : 'Paragrafı Kopyala'}
                 </button>
               </div>
             </div>
@@ -309,6 +330,7 @@ export default function CommentaryView() {
                       <b className="cm-time">{fmtTrTime(item.t)} TRT</b>
                       <span className={`rd-pill ${item.tone}`}>{item.mood}</span>
                       {item.kind === 'alert' ? <span className="rd-pill warn">⚡ ACİL</span> : null}
+                      {item.ai ? <span className="rd-pill up">✨ AI</span> : null}
                       {item.changes?.length ? (
                         <span className="dim" style={{ fontSize: 10 }}>
                           {item.changes.slice(0, 2).join(' · ')}
@@ -317,10 +339,10 @@ export default function CommentaryView() {
                     </div>
                     <button
                       type="button"
-                      className={`textbtn ${copiedId === item.id ? 'on' : ''}`}
-                      onClick={() => handleCopy(item)}
+                      className={`textbtn ${copiedId === `${item.id}:full` ? 'on' : ''}`}
+                      onClick={() => handleCopy(item, 'full')}
                     >
-                      {copiedId === item.id ? '✓' : 'Kopyala'}
+                      {copiedId === `${item.id}:full` ? '✓' : 'Kopyala'}
                     </button>
                   </div>
                   <p className="cm-item-text">{item.text}</p>

@@ -271,6 +271,7 @@ function commentaryPayload() {
     now: Date.now(),
     intervalSec: COMMENTARY_INTERVAL_MS / 1000,
     nextAt: nextCommentaryAt,
+    aiEnabled: Boolean((process.env.GEMINI_API_KEY || '').trim()),
     count: commentaryItems.length,
     latest: commentaryItems[0] || null,
     items: commentaryItems,
@@ -301,7 +302,7 @@ async function generateCommentary(kind = 'periodic', triggerReason = null) {
   const prev = commentaryItems[0] || null;
   let entry = buildCommentaryEntry({ radarSnap, obSnap, xyzSnap, prevEntry: prev, kind, triggerReason });
   if (!entry) return null;
-  entry = await polishWithGeminiIfConfigured(entry, JSON.stringify(entry.metrics));
+  entry = await polishWithGeminiIfConfigured(entry, prev);
   commentaryItems.unshift(entry);
   if (commentaryItems.length > 48) commentaryItems.length = 48;
   try {

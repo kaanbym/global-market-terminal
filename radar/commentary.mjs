@@ -322,6 +322,8 @@ export function buildCommentaryEntry({ radarSnap, obSnap, xyzSnap, prevEntry = n
   });
   const shareText = `[${trTime} TRT · ${mood}]\n${text}`;
 
+  const xPostRaw = `${trTime} TRT | ${mood}: XYZ100 ${fmtPx(xyz.px)} (${b15 > 0 ? '+' : ''}${b15}, CVD ${fmtUsd(xyzCvd15)}), Tech ${techLongs.length}↑/${techShorts.length}↓, GOLD ${goldB15 > 0 ? '+' : ''}${goldB15}.${supWall ? ` Destek ${fmtPx(supWall.px)}` : ''}${resWall ? ` · Direnç ${fmtPx(resWall.px)}` : ''}`.slice(0, 275);
+
   const highlights = [
     { label: 'XYZ100', val: `${fmtPx(xyz.px)} (${b15 > 0 ? '+' : ''}${b15})`, tone: b15 >= 15 ? 'up' : b15 <= -15 ? 'down' : 'flat' },
     { label: 'CVD 15dk', val: fmtUsd(xyzCvd15), tone: xyzCvd15 > 20_000 ? 'up' : xyzCvd15 < -20_000 ? 'down' : 'flat' },
@@ -339,6 +341,7 @@ export function buildCommentaryEntry({ radarSnap, obSnap, xyzSnap, prevEntry = n
     mood,
     tone,
     text,
+    xPost: xPostRaw,
     shareText,
     changes,
     highlights,
@@ -356,43 +359,89 @@ export function buildCommentaryEntry({ radarSnap, obSnap, xyzSnap, prevEntry = n
       btcB15,
       techUp: techLongs.length,
       techDown: techShorts.length,
+      shortBuilders: shortBuilders.slice(0, 4).map((m) => m.ticker),
+      longBuilders: longBuilders.slice(0, 4).map((m) => m.ticker),
+      squeeze: squeezeCandidates.slice(0, 3).map((m) => `${m.ticker} %${m.risk.value}`),
+      supportWall: supWall ? { px: supWall.px, usd: supWall.usd } : null,
+      resistanceWall: resWall ? { px: resWall.px, usd: resWall.usd } : null,
+      vwap: fin(vwap) ? vwap : null,
       mood,
     },
   };
 }
 
-// İsteğe bağlı Gemini Flash cilalama (GEMINI_API_KEY tanımlıysa aktif olur; yoksa 0 maliyetli yerel motor anında döner)
-export async function polishWithGeminiIfConfigured(entry, contextSummary) {
-  const apiKey = process.env.GEMINI_API_KEY || '';
+// Gemini Flash AI Yorum Üretici (GEMINI_API_KEY ortam değişkeni tanımlıysa aktif olur; yoksa 0 maliyetli yerel motor anında döner)
+export async function polishWithGeminiIfConfigured(entry, prevEntry = null) {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey || !entry) return entry;
-  try {
-    const prompt = `Aşağıdaki canlı piyasa verilerini kullanarak deneyimli bir kurumsal trader ağzıyla Türkçe, akıcı, tek paragraf (3-4 cümle, maksimum 95 kelime) kısa vadeli (15-60dk) piyasa fiyatlama yorumu yaz. Yatırım tavsiyesi ifadesi kullanma, sadece verilen gerçek sayıları kullan ve uydurma veri ekleme.\n\nÖzet veri:\n${contextSummary}\n\nTaslak:\n${entry.text}`;
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.45, maxOutputTokens: 260 },
-        }),
-        signal: AbortSignal.timeout(8000),
+
+  const models = [process.env.GEMINI_MODEL || 'gemini-2.5-flash', 'gemini-2.0-flash'];
+  const prevNote = prevEntry?.text ? `\nÖnceki 5dk yorumu (aynı cümle kalıplarını tekrarlama, değişimi vurgula):\n${prevEntry.text}` : '';
+  const prompt = `Sen kıdemli bir vadeli işlemler & emir akışı (orderflow) masası traderısın. Aşağıdaki canlı Hyperliquid verilerini okuyarak Türkçe, doğal, keskin ve tekrara düşmeyen bir kısa vadeli (15-60dk) piyasa fiyatlama yorumu üret.
+
+Kurallar:
+- Sadece verilen gerçek sayıları kullan; asla sayı uydurma.
+- "Yatırım tavsiyesi değildir" gibi klişeler yazma.
+- Eğer short/long kalabalığı ile emir defteri veya fiyat hareketi çelişiyorsa (emilim / squeeze tuzağı / ayrışma) bunu mutlaka yakala.
+- Sadece geçerli JSON döndür:
+  {"paragraph": "3-4 cümle, maksimum 95 kelime akıcı kurumsal masa yorumu", "xPost": "maksimum 265 karakter, X (Twitter) için vurucu kısa özet"}
+
+Canlı metrikler:
+${JSON.stringify(entry.metrics)}
+
+Ham analiz taslağı:
+${entry.text}${prevNote}`;
+
+  for (const model of [...new Set(models)]) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.5,
+              maxOutputTokens: 450,
+              responseMimeType: 'application/json',
+            },
+          }),
+          signal: AbortSignal.timeout(10_000),
+        }
+      );
+      if (!res.ok) continue;
+      const j = await res.json();
+      const rawText = j?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!rawText) continue;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        const m = rawText.match(/\{[\s\S]*\}/);
+        if (m) parsed = JSON.parse(m[0]);
       }
-    );
-    if (!res.ok) return entry;
-    const j = await res.json();
-    const out = j?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    if (out && out.length > 80) {
-      const trTime = new Date(entry.t).toLocaleTimeString('tr-TR', {
-        timeZone: 'Europe/Istanbul',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      });
-      return { ...entry, text: out, shareText: `[${trTime} TRT · ${entry.mood}]\n${out}`, ai: true };
+      const para = typeof parsed?.paragraph === 'string' ? parsed.paragraph.trim() : '';
+      const xPost = typeof parsed?.xPost === 'string' ? parsed.xPost.trim().slice(0, 280) : entry.xPost;
+      if (para.length >= 60) {
+        const trTime = new Date(entry.t).toLocaleTimeString('tr-TR', {
+          timeZone: 'Europe/Istanbul',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+        return {
+          ...entry,
+          text: para,
+          xPost: xPost || entry.xPost,
+          shareText: `[${trTime} TRT · ${entry.mood}]\n${para}`,
+          ai: true,
+          aiModel: model,
+        };
+      }
+    } catch {
+      /* try fallback model */
     }
-  } catch {
-    /* fallback cleanly to deterministic entry */
   }
   return entry;
 }
