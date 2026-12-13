@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRadar } from './radar/engine.mjs';
+import { buildCommentaryEntry, polishWithGeminiIfConfigured } from './radar/commentary.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, 'dist');
 const DATA_DIR = path.join(__dirname, 'data');
 const SNAP_FILE = path.join(DATA_DIR, 'snapshots.json');
+const COMMENTARY_FILE = path.join(DATA_DIR, 'commentary.json');
 const PORT = Number(process.env.PORT || 4173);
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -202,6 +204,151 @@ radar.start().catch((err) => console.error('[radar] başlatma hatası:', err));
 const radarClients = new Set();
 const orderbookClients = new Set();
 const xyzClients = new Set();
+const commentaryClients = new Set();
+
+// ── 5 Dakikalık Canlı Piyasa Yorum Akışı (Otomatik + Acil Kırılım) ──
+const COMMENTARY_INTERVAL_MS = 5 * 60_000;
+let commentaryItems = [];
+let nextCommentaryAt = Date.now() + 14_000;
+let lastAlertCommentaryAt = 0;
+let lastManualCommentaryAt = 0;
+
+try {
+  if (fs.existsSync(COMMENTARY_FILE)) {
+    const raw = JSON.parse(fs.readFileSync(COMMENTARY_FILE, 'utf8'));
+    if (Array.isArray(raw)) commentaryItems = raw.slice(0, 48);
+  }
+} catch {
+  commentaryItems = [];
+}
+
+function buildCommentaryPulse() {
+  const r = radar.snapshot();
+  const ob = radar.orderbookSnapshot();
+  const xyzS = radar.xyz100Snapshot();
+  const byId = new Map((r?.markets || []).map((m) => [m.id, m]));
+  const obById = new Map((ob?.markets || []).map((b) => [b.id, b]));
+  const xyz = byId.get('xyz100');
+  const sp = byId.get('sp500');
+  const gold = byId.get('gold');
+  const btc = byId.get('btc');
+  const xyzOb = obById.get('xyz100');
+  const tech = (r?.markets || []).filter((m) => m.group === 'tech');
+  const risks = (r?.markets || [])
+    .filter((m) => m.risk?.value >= 5)
+    .sort((a, b) => b.risk.value - a.risk.value)
+    .slice(0, 5)
+    .map((m) => ({ id: m.id, ticker: m.ticker, side: m.risk.side, value: m.risk.value, crowd: m.crowd }));
+  const topShort = tech
+    .slice()
+    .sort((a, b) => (a.bias?.[15]?.score ?? 0) - (b.bias?.[15]?.score ?? 0))
+    .slice(0, 4)
+    .map((m) => ({ ticker: m.ticker, b15: m.bias?.[15]?.score ?? 0, cvd15: m.w?.[15]?.cvd || 0, reg: m.regime?.[15]?.label }));
+  const topLong = tech
+    .slice()
+    .sort((a, b) => (b.bias?.[15]?.score ?? 0) - (a.bias?.[15]?.score ?? 0))
+    .slice(0, 4)
+    .map((m) => ({ ticker: m.ticker, b15: m.bias?.[15]?.score ?? 0, cvd15: m.w?.[15]?.cvd || 0, reg: m.regime?.[15]?.label }));
+  return {
+    ws: r?.ws || 'connecting',
+    xyz100: xyz ? { px: xyz.px, b15: xyz.bias?.[15]?.score, b60: xyz.bias?.[60]?.score, cvd15: xyz.w?.[15]?.cvd, fundApr: xyz.fundApr, basisBps: xyz.basisBps, crowd: xyz.crowd } : null,
+    sp500: sp ? { px: sp.px, b15: sp.bias?.[15]?.score } : null,
+    gold: gold ? { px: gold.px, b15: gold.bias?.[15]?.score, b60: gold.bias?.[60]?.score } : null,
+    btc: btc ? { px: btc.px, b15: btc.bias?.[15]?.score } : null,
+    vwap: xyzS?.intraday?.vwap ?? null,
+    supportWall: xyzOb?.support?.nearWall || xyzOb?.support?.topWall || null,
+    resistanceWall: xyzOb?.resistance?.nearWall || xyzOb?.resistance?.topWall || null,
+    supportStrength: xyzOb?.support?.strength ?? null,
+    resistanceStrength: xyzOb?.resistance?.strength ?? null,
+    risks,
+    topShort,
+    topLong,
+  };
+}
+
+function commentaryPayload() {
+  return {
+    now: Date.now(),
+    intervalSec: COMMENTARY_INTERVAL_MS / 1000,
+    nextAt: nextCommentaryAt,
+    count: commentaryItems.length,
+    latest: commentaryItems[0] || null,
+    items: commentaryItems,
+    pulse: buildCommentaryPulse(),
+  };
+}
+
+function broadcastCommentary() {
+  if (commentaryClients.size === 0) return;
+  const msg = `data: ${JSON.stringify(commentaryPayload())}\n\n`;
+  for (const res of commentaryClients) {
+    if (res.destroyed || res.writableEnded) {
+      commentaryClients.delete(res);
+      continue;
+    }
+    try {
+      res.write(msg);
+    } catch {
+      commentaryClients.delete(res);
+    }
+  }
+}
+
+async function generateCommentary(kind = 'periodic', triggerReason = null) {
+  const radarSnap = radar.snapshot();
+  const obSnap = radar.orderbookSnapshot();
+  const xyzSnap = radar.xyz100Snapshot();
+  const prev = commentaryItems[0] || null;
+  let entry = buildCommentaryEntry({ radarSnap, obSnap, xyzSnap, prevEntry: prev, kind, triggerReason });
+  if (!entry) return null;
+  entry = await polishWithGeminiIfConfigured(entry, JSON.stringify(entry.metrics));
+  commentaryItems.unshift(entry);
+  if (commentaryItems.length > 48) commentaryItems.length = 48;
+  try {
+    fs.writeFileSync(COMMENTARY_FILE, JSON.stringify(commentaryItems));
+  } catch {
+    /* ignore disk write failure */
+  }
+  if (kind === 'periodic') nextCommentaryAt = Date.now() + COMMENTARY_INTERVAL_MS;
+  broadcastCommentary();
+  return entry;
+}
+
+// İlk yorum 14 sn sonra (mumlar ısınınca) üretilir, ardından her 5 dakikada bir otomatik
+setTimeout(() => {
+  generateCommentary('periodic').catch(() => {});
+  setInterval(() => {
+    generateCommentary('periodic').catch(() => {});
+  }, COMMENTARY_INTERVAL_MS);
+}, 14_000);
+
+// Kritik rejim kırılımlarında acil bülten (3 dk soğuma süresiyle spam önlenir)
+setInterval(() => {
+  const now = Date.now();
+  if (now - lastAlertCommentaryAt < 3 * 60_000 || !commentaryItems.length) return;
+  const r = radar.snapshot();
+  const xyz = r?.markets?.find((m) => m.id === 'xyz100');
+  const prev = commentaryItems[0]?.metrics;
+  if (!xyz || !prev) return;
+  const b15 = xyz.bias?.[15]?.score ?? 0;
+  let reason = null;
+  if (prev.b15 <= -15 && b15 >= 35) reason = `XYZ100 sert yukarı döndü (${prev.b15} → +${b15})`;
+  else if (prev.b15 >= 15 && b15 <= -35) reason = `XYZ100 sert aşağı kırıldı (+${prev.b15} → ${b15})`;
+  else {
+    const highRisk = r.markets.find((m) => (m.id === 'xyz100' || m.id === 'nvda' || m.id === 'sp500') && m.risk?.value >= 28);
+    if (highRisk) reason = `${highRisk.ticker} ${highRisk.risk.side === 'short' ? 'Short Squeeze' : 'Long Tasfiye'} riski %${highRisk.risk.value}`;
+  }
+  if (reason) {
+    lastAlertCommentaryAt = now;
+    generateCommentary('alert', reason).catch(() => {});
+  }
+}, 30_000);
+
+// Canlı nabız (pulse) güncellemesi: yorum sekmesi açıkken her 4 sn
+setInterval(() => {
+  if (commentaryClients.size > 0) broadcastCommentary();
+}, 4000);
+
 setInterval(() => {
   if (radarClients.size > 0) {
     const msg = `data: ${JSON.stringify(radar.snapshot())}\n\n`;
@@ -647,6 +794,45 @@ const server = http.createServer(async (req, res) => {
     if (snap) res.write(`retry: 3000\ndata: ${JSON.stringify(snap)}\n\n`);
     xyzClients.add(res);
     const cleanup = () => xyzClients.delete(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    return;
+  }
+
+  if (url.pathname === '/api/commentary' && req.method === 'GET') {
+    if (commentaryItems.length === 0) {
+      await generateCommentary('periodic').catch(() => {});
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(commentaryPayload()));
+    return;
+  }
+
+  if (url.pathname === '/api/commentary/now' && req.method === 'POST') {
+    const now = Date.now();
+    if (now - lastManualCommentaryAt >= 12_000 || commentaryItems.length === 0) {
+      lastManualCommentaryAt = now;
+      await generateCommentary('manual', 'Manuel anlık yorum').catch(() => {});
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(commentaryPayload()));
+    return;
+  }
+
+  if (url.pathname === '/api/commentary/stream') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    if (commentaryItems.length === 0) {
+      await generateCommentary('periodic').catch(() => {});
+    }
+    res.write(`retry: 3000\ndata: ${JSON.stringify(commentaryPayload())}\n\n`);
+    commentaryClients.add(res);
+    const cleanup = () => commentaryClients.delete(res);
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);

@@ -69,6 +69,7 @@ export const LAYOUTS = [
   { id: 'xyz100', label: '★ XYZ100' },
   { id: 'orderbook', label: 'Emir Defteri' },
   { id: 'evolution', label: 'Evrim' },
+  { id: 'commentary', label: 'Yorumlar' },
   { id: 'table', label: 'Fiyatlar' },
   { id: 'overview', label: 'Özet & Makas' },
   { id: 'alerts', label: 'Alarmlar' },

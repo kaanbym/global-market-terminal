@@ -4,6 +4,7 @@ import RadarView, { RadarAlertsView, RadarOverviewView, useRadar } from './Radar
 import EvolutionMapView from './EvolutionMap.jsx';
 import OrderbookView from './OrderbookView.jsx';
 import Xyz100View from './Xyz100View.jsx';
+import CommentaryView from './CommentaryView.jsx';
 import MarketLogo from './MarketLogo.jsx';
 import {
   addWatchCoin,
@@ -827,6 +828,7 @@ export default function App() {
     layout === 'xyz100' ||
     layout === 'orderbook' ||
     layout === 'evolution' ||
+    layout === 'commentary' ||
     layout === 'overview' ||
     layout === 'alerts';
   const statusLabel =
@@ -986,6 +988,7 @@ export default function App() {
         {layout === 'xyz100' ? <Xyz100View /> : null}
         {layout === 'orderbook' ? <OrderbookView q={filter} /> : null}
         {layout === 'evolution' ? <EvolutionMapView q={filter} /> : null}
+        {layout === 'commentary' ? <CommentaryView /> : null}
         {layout === 'overview' ? <RadarOverviewView /> : null}
         {layout === 'alerts' ? <RadarAlertsView q={filter} /> : null}
 
