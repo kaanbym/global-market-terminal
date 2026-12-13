@@ -148,6 +148,9 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       tidQ: [],
       minute: new Map(), // minuteTs -> { b, s }
       book: null,
+      bookRaw: null,
+      bookWide: null,
+      wallSeen: new Map(),
       imbEma: null,
       imbAt: 0,
       samples: [],
@@ -276,36 +279,160 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     }
   }
 
+  const BOOK_FOCUS_IDS = [
+    'xyz100',
+    'nvda',
+    'sp500',
+    'gold',
+    'aapl',
+    'msft',
+    'tsla',
+    'amzn',
+    'meta',
+    'googl',
+    'amd',
+    'pltr',
+    'nflx',
+    'mu',
+    'asml',
+  ];
+  const BOOK_FOCUS_SET = new Set(BOOK_FOCUS_IDS);
+
+  function parseSideLevels(levels, mid, isBid) {
+    const out = [];
+    let cum = 0;
+    for (const l of levels) {
+      const px = num(l.px);
+      const sz = num(l.sz);
+      if (px == null || sz == null || px <= 0) continue;
+      const usd = px * sz;
+      cum += usd;
+      const bps = isBid ? ((mid - px) / mid) * 1e4 : ((px - mid) / mid) * 1e4;
+      out.push({ px, sz, usd: Math.round(usd), cum: Math.round(cum), n: Number(l.n) || 1, bps: round(Math.max(0, bps), 2) });
+    }
+    return out;
+  }
+
   function applyBook(m, data) {
-    const bids = data?.levels?.[0];
-    const asks = data?.levels?.[1];
-    if (!Array.isArray(bids) || !Array.isArray(asks) || !bids.length || !asks.length) return;
-    const bb = num(bids[0].px);
-    const ba = num(asks[0].px);
-    if (bb == null || ba == null) return;
+    const rawBids = data?.levels?.[0];
+    const rawAsks = data?.levels?.[1];
+    if (!Array.isArray(rawBids) || !Array.isArray(rawAsks) || !rawBids.length || !rawAsks.length) return;
+    const bb = num(rawBids[0].px);
+    const ba = num(rawAsks[0].px);
+    if (bb == null || ba == null || bb <= 0 || ba <= 0) return;
     const mid = (bb + ba) / 2;
-    let bUsd = 0;
-    let aUsd = 0;
-    for (const l of bids) {
-      const px = num(l.px);
-      if (px == null || px < mid * (1 - BOOK_BAND)) break;
-      bUsd += px * num(l.sz);
-    }
-    for (const l of asks) {
-      const px = num(l.px);
-      if (px == null || px > mid * (1 + BOOK_BAND)) break;
-      aUsd += px * num(l.sz);
-    }
-    const tot = bUsd + aUsd;
-    const imb = tot > 0 ? (bUsd - aUsd) / tot : 0;
     const now = Date.now();
-    if (m.imbEma == null) m.imbEma = imb;
-    else {
-      const a = 1 - Math.exp(-(now - m.imbAt) / 20_000);
-      m.imbEma += a * (imb - m.imbEma);
+    const bids = parseSideLevels(rawBids, mid, true);
+    const asks = parseSideLevels(rawAsks, mid, false);
+    if (!bids.length || !asks.length) return;
+
+    const bidSpan = bids[bids.length - 1].bps || 0.1;
+    const askSpan = asks[asks.length - 1].bps || 0.1;
+    const spanBps = round(Math.max(0.1, (bidSpan + askSpan) / 2), 2);
+    const bbSz = bids[0].sz || 0;
+    const baSz = asks[0].sz || 0;
+    const microPx = bbSz + baSz > 0 ? (bb * baSz + ba * bbSz) / (bbSz + baSz) : mid;
+    const microBps = round(((microPx - mid) / mid) * 1e4, 2);
+
+    const parsed = {
+      mid,
+      bb,
+      ba,
+      spreadBps: round(((ba - bb) / mid) * 1e4, 2),
+      microBps,
+      spanBps,
+      bidSpanBps: round(bidSpan, 1),
+      askSpanBps: round(askSpan, 1),
+      bids,
+      asks,
+      at: now,
+    };
+
+    // Ham (yakın) vs Geniş (nSigFigs:4) defteri kendiliğinden ayırt et
+    let isWide = false;
+    if (BOOK_FOCUS_SET.has(m.spec.id)) {
+      if (!m.bookRaw && !m.bookWide) {
+        m.bookRaw = parsed;
+      } else if (m.bookRaw && !m.bookWide) {
+        if (spanBps > m.bookRaw.spanBps * 1.8) {
+          m.bookWide = parsed;
+          isWide = true;
+        } else if (spanBps < m.bookRaw.spanBps / 1.8) {
+          m.bookWide = m.bookRaw;
+          m.bookRaw = parsed;
+        } else {
+          m.bookRaw = parsed;
+        }
+      } else if (!m.bookRaw && m.bookWide) {
+        m.bookRaw = parsed;
+      } else {
+        const dRaw = Math.abs(Math.log(spanBps / Math.max(0.1, m.bookRaw.spanBps)));
+        const dWide = Math.abs(Math.log(spanBps / Math.max(0.1, m.bookWide.spanBps)));
+        if (dWide < dRaw) {
+          m.bookWide = parsed;
+          isWide = true;
+        } else {
+          m.bookRaw = parsed;
+        }
+      }
+    } else {
+      m.bookRaw = parsed;
     }
-    m.imbAt = now;
-    m.book = { imb, bidUsd: bUsd, askUsd: aUsd, spreadBps: ((ba - bb) / mid) * 1e4, at: now };
+
+    // Duvar kalıcılığı (wall persistence): kalın emirler ne zamandır yerinde?
+    if (BOOK_FOCUS_SET.has(m.spec.id)) {
+      const allUsd = [...bids, ...asks].map((l) => l.usd).filter((v) => v > 0);
+      const med = median(allUsd) || 1;
+      const totUsd = allUsd.reduce((a, b) => a + b, 0) || 1;
+      const wallCut = Math.max(med * 2.3, totUsd * 0.065);
+      const tag = isWide ? 'W' : 'R';
+      const activeKeys = new Set();
+      for (const [side, arr] of [
+        ['B', bids],
+        ['A', asks],
+      ]) {
+        for (const l of arr) {
+          if (l.usd < wallCut) continue;
+          const key = `${tag}:${side}:${l.px}`;
+          activeKeys.add(key);
+          const prev = m.wallSeen.get(key);
+          if (prev) {
+            prev.lastAt = now;
+            if (l.usd > prev.maxUsd) prev.maxUsd = l.usd;
+          } else {
+            m.wallSeen.set(key, { firstAt: now, lastAt: now, maxUsd: l.usd });
+          }
+        }
+      }
+      for (const [k, v] of m.wallSeen) {
+        if (k.startsWith(`${tag}:`) && !activeKeys.has(k) && now - v.lastAt > 8000) {
+          m.wallSeen.delete(k);
+        }
+      }
+    }
+
+    // Ana radar defter dengesi ham defterden (veya sadece geniş varsa ondan) beslenir
+    if (!isWide || !m.bookRaw) {
+      let bUsd = 0;
+      let aUsd = 0;
+      for (const l of bids) {
+        if (l.px < mid * (1 - BOOK_BAND)) break;
+        bUsd += l.usd;
+      }
+      for (const l of asks) {
+        if (l.px > mid * (1 + BOOK_BAND)) break;
+        aUsd += l.usd;
+      }
+      const tot = bUsd + aUsd;
+      const imb = tot > 0 ? (bUsd - aUsd) / tot : 0;
+      if (m.imbEma == null) m.imbEma = imb;
+      else {
+        const a = 1 - Math.exp(-(now - m.imbAt) / 20_000);
+        m.imbEma += a * (imb - m.imbEma);
+      }
+      m.imbAt = now;
+      m.book = { imb, bidUsd: bUsd, askUsd: aUsd, spreadBps: parsed.spreadBps, at: now };
+    }
   }
 
   // ── WebSocket ──
@@ -330,8 +457,11 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         for (const type of ['activeAssetCtx', 'trades', 'l2Book']) {
           sock.send(JSON.stringify({ method: 'subscribe', subscription: { type, coin: m.spec.coin } }));
         }
+        if (BOOK_FOCUS_SET.has(m.spec.id)) {
+          sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin, nSigFigs: 4 } }));
+        }
       }
-      log.log('[radar] Hyperliquid WS bağlı');
+      log.log('[radar] Hyperliquid WS bağlı (çift kademeli emir defteri aktif)');
     };
     sock.onmessage = (e) => {
       lastMsgAt = Date.now();
@@ -1582,6 +1712,296 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     return payload;
   }
 
+  // ── Emir Defteri Mikro-Yapı Analizi (Yakın + Geniş Çift Defter) ──
+  function zoneOf(bps) {
+    if (bps <= 10) return 'YAKIN';
+    if (bps <= 30) return 'ORTA';
+    return 'UZAK';
+  }
+
+  function annotateBook(m, book, tag, now) {
+    if (!book) return null;
+    const allUsd = [...book.bids, ...book.asks].map((l) => l.usd).filter((v) => v > 0);
+    const med = median(allUsd) || 1;
+    const totUsd = allUsd.reduce((a, b) => a + b, 0) || 1;
+    const wallCut = Math.max(med * 2.3, totUsd * 0.065);
+    const mapSide = (arr, side) =>
+      arr.map((l) => {
+        const isWall = l.usd >= wallCut;
+        const seen = m.wallSeen.get(`${tag}:${side}:${l.px}`);
+        const ageSec = seen ? Math.max(0, Math.round((now - seen.firstAt) / 1000)) : 0;
+        return {
+          ...l,
+          isWall,
+          mult: round(l.usd / med, 1),
+          zone: zoneOf(l.bps),
+          ageSec,
+          persistent: isWall && ageSec >= 20,
+        };
+      });
+    return {
+      mid: book.mid,
+      bb: book.bb,
+      ba: book.ba,
+      spreadBps: book.spreadBps,
+      microBps: book.microBps,
+      spanBps: book.spanBps,
+      bidSpanBps: book.bidSpanBps,
+      askSpanBps: book.askSpanBps,
+      bidTotal: book.bids.length ? book.bids[book.bids.length - 1].cum : 0,
+      askTotal: book.asks.length ? book.asks[book.asks.length - 1].cum : 0,
+      bids: mapSide(book.bids, 'B'),
+      asks: mapSide(book.asks, 'A'),
+      at: book.at,
+    };
+  }
+
+  function mergeDepth(rawBook, wideBook) {
+    if (!rawBook && !wideBook) return { bids: [], asks: [], maxBps: 0 };
+    if (!wideBook) return { bids: rawBook.bids, asks: rawBook.asks, maxBps: rawBook.spanBps };
+    if (!rawBook) return { bids: wideBook.bids, asks: wideBook.asks, maxBps: wideBook.spanBps };
+    const mergeSide = (rArr, wArr, rawSpan) => {
+      const out = rArr.map((l) => ({ ...l, src: 'raw' }));
+      let cum = out.length ? out[out.length - 1].cum : 0;
+      for (const l of wArr) {
+        if (l.bps <= rawSpan + 0.4) continue;
+        cum += l.usd;
+        out.push({ ...l, cum: Math.round(cum), src: 'wide' });
+      }
+      return out;
+    };
+    const bids = mergeSide(rawBook.bids, wideBook.bids, rawBook.bidSpanBps);
+    const asks = mergeSide(rawBook.asks, wideBook.asks, rawBook.askSpanBps);
+    const maxBps = round(Math.max(bids[bids.length - 1]?.bps || 0, asks[asks.length - 1]?.bps || 0), 1);
+    return { bids, asks, maxBps };
+  }
+
+  function analyzeOrderbook(m, now) {
+    const raw = annotateBook(m, m.bookRaw, 'R', now);
+    const wide = annotateBook(m, m.bookWide, 'W', now);
+    const primary = raw || wide;
+    if (!primary) return null;
+
+    const merged = mergeDepth(raw, wide);
+    const a = m.analysis;
+
+    // 3 kademe aralığı: Yakın (0–10 bps), Orta (10–30 bps), Uzak (30–80 bps)
+    const bandSpec = [
+      { id: 'near', label: 'Yakın (0–10 bp)', min: 0, max: 10 },
+      { id: 'mid', label: 'Orta (10–30 bp)', min: 10, max: 30 },
+      { id: 'far', label: 'Uzak (30–80 bp)', min: 30, max: 85 },
+    ];
+    const bands = bandSpec.map((b) => {
+      const bidUsd = Math.round(merged.bids.filter((l) => l.bps >= b.min && l.bps < b.max).reduce((s, l) => s + l.usd, 0));
+      const askUsd = Math.round(merged.asks.filter((l) => l.bps >= b.min && l.bps < b.max).reduce((s, l) => s + l.usd, 0));
+      const tot = bidUsd + askUsd;
+      const imb = tot > 0 ? Math.round(((bidUsd - askUsd) / tot) * 100) : 0;
+      return { ...b, bidUsd, askUsd, imb, covered: merged.maxBps >= b.min + 2 };
+    });
+
+    // Destek & Direnç kuvveti + kırılganlık (konsantrasyon, 15dk hacme oran, hava boşluğu)
+    const vol15 = a?.w?.[15]?.vol || 0;
+    const refFlow = Math.max(vol15 * 0.35, 100_000);
+    const evalSide = (levels, oppLevels, nearUsd, midUsd) => {
+      const tot = levels.length ? levels[levels.length - 1].cum : 0;
+      const oppTot = oppLevels.length ? oppLevels[oppLevels.length - 1].cum : 0;
+      const nearMidUsd = nearUsd + midUsd;
+      const maxLvl = levels.reduce((best, l) => (!best || l.usd > best.usd ? l : best), null);
+      const concentrationPct = tot > 0 && maxLvl ? Math.round((maxLvl.usd / tot) * 100) : 0;
+      const nearSharePct = tot > 0 ? Math.round((nearUsd / tot) * 100) : 0;
+      const ratioVsOpp = tot + oppTot > 0 ? tot / (tot + oppTot) : 0.5;
+      const depthVsFlow = clamp(Math.log10(1 + (nearMidUsd / refFlow) * 4) / 1.4, 0, 1);
+
+      // Hava boşluğu: yakın (0–10 bp) toplam derinliğin <%10'u ise ilk katman zayıf/boşluklu
+      const vacuumNear = tot > 0 && nearSharePct < 10 && merged.maxBps > 20;
+      const singleWallFragile = concentrationPct >= 52;
+
+      let strength = Math.round(
+        clamp(ratioVsOpp * 52 + depthVsFlow * 38 + (nearSharePct >= 15 ? 12 : 0) - (singleWallFragile ? 14 : 0) - (vacuumNear ? 16 : 0), 8, 98)
+      );
+      let fragility = 'ORTA';
+      let fragilityTone = 'warn';
+      if (strength >= 64 && !vacuumNear && !singleWallFragile) {
+        fragility = 'SAĞLAM';
+        fragilityTone = 'up';
+      } else if (strength <= 40 || vacuumNear || (singleWallFragile && ratioVsOpp < 0.48)) {
+        fragility = 'KIRILGAN';
+        fragilityTone = 'down';
+      }
+
+      const walls = levels.filter((l) => l.isWall);
+      const nearWall = walls.find((l) => l.bps <= 12) || null;
+      return {
+        strength,
+        fragility,
+        fragilityTone,
+        totalUsd: tot,
+        nearUsd,
+        nearMidUsd,
+        concentrationPct,
+        nearSharePct,
+        vacuumNear,
+        singleWallFragile,
+        topWall: maxLvl ? { px: maxLvl.px, usd: maxLvl.usd, bps: maxLvl.bps, zone: maxLvl.zone, ageSec: maxLvl.ageSec, persistent: maxLvl.persistent, mult: maxLvl.mult } : null,
+        nearWall: nearWall ? { px: nearWall.px, usd: nearWall.usd, bps: nearWall.bps, zone: nearWall.zone, ageSec: nearWall.ageSec, persistent: nearWall.persistent, mult: nearWall.mult } : null,
+      };
+    };
+
+    const support = evalSide(merged.bids, merged.asks, bands[0].bidUsd, bands[1].bidUsd);
+    const resistance = evalSide(merged.asks, merged.bids, bands[0].askUsd, bands[1].askUsd);
+
+    // En belirgin duvarlar (yakın + geniş birleşik)
+    const walls = [
+      ...merged.bids.filter((l) => l.isWall).map((l) => ({ side: 'bid', ...l })),
+      ...merged.asks.filter((l) => l.isWall).map((l) => ({ side: 'ask', ...l })),
+    ]
+      .sort((x, y) => y.usd / (1 + y.bps * 0.08) - x.usd / (1 + x.bps * 0.08))
+      .slice(0, 10);
+
+    // Defter Skoru (−100 satış baskılı … +100 alış baskılı)
+    const nearImb = bands[0].imb;
+    const midImb = bands[1].imb;
+    const farImb = bands[2].imb;
+    const bookScore = Math.round(
+      clamp(nearImb * 0.50 + midImb * 0.32 + farImb * 0.18 + (primary.microBps || 0) * 4, -100, 100)
+    );
+
+    // Saf Defter Öngörüsü
+    let code = 'BALANCED';
+    let label = 'DEFTER DENGELİ / YATAY';
+    let tone = 'flat';
+    let summary = 'Alış ve satış kademeleri dengeli dağılmış; net duvar baskısı henüz oluşmadı.';
+
+    if (support.nearWall && resistance.nearWall && Math.abs(bookScore) < 22) {
+      code = 'PINNED_RANGE';
+      label = 'ÇİFT TARAFLI DUVAR · BANT SIKIŞMASI';
+      tone = 'warn';
+      summary = `Yakında hem destek (-${support.nearWall.bps}bp) hem direnç (+${resistance.nearWall.bps}bp) duvarı var; kırılan duvar yönünde hızlanma beklenir.`;
+    } else if (bookScore >= 24 && resistance.fragility === 'KIRILGAN') {
+      code = 'CLEAR_UP';
+      label = 'DESTEK SAĞLAM · ÜSTÜ BOŞ (YUKARI AÇIK) ↑';
+      tone = 'up';
+      summary = `Yakın/orta destek kuvvetli (${support.strength}/100), yukarıda direnç kırılgan (${resistance.strength}/100) — alıcı gelirse rahat yukarı gider.`;
+    } else if (bookScore <= -24 && support.fragility === 'KIRILGAN') {
+      code = 'FRAGILE_DOWN';
+      label = 'DİRENÇ AĞIR · ALTI KIRILGAN (DÜŞÜŞ RİSKİ) ↓';
+      tone = 'down';
+      summary = `Satış kademeleri baskın (${resistance.strength}/100), alt destek kırılgan (${support.strength}/100) — satış gelirse hızlı aşağı sarkabilir.`;
+    } else if (resistance.nearWall && bookScore <= -14) {
+      code = 'WALL_CAP';
+      label = 'YAKIN DİRENÇ DUVARI BASKILI ↓';
+      tone = 'down';
+      summary = `+${resistance.nearWall.bps} bp mesafede ${usd(resistance.nearWall.usd).slice(1)} satış duvarı fiyatı baskılıyor; aşılmadıkça yükseliş zor.`;
+    } else if (support.nearWall && bookScore >= 14) {
+      code = 'WALL_FLOOR';
+      label = 'YAKIN DESTEK DUVARI GÜÇLÜ ↑';
+      tone = 'up';
+      summary = `-${support.nearWall.bps} bp mesafede ${usd(support.nearWall.usd).slice(1)} alış duvarı taban oluşturuyor; tepki/devam zemini sağlam.`;
+    } else if (bookScore >= 18) {
+      code = 'BID_TILT';
+      label = 'ALIŞ KADEMELERİ AĞIR BASIYOR ↑';
+      tone = 'up3';
+      summary = `Yakın (%${nearImb > 0 ? `+${nearImb}` : nearImb}) ve orta (%${midImb > 0 ? `+${midImb}` : midImb}) kademelerde alış likiditesi üstün.`;
+    } else if (bookScore <= -18) {
+      code = 'ASK_TILT';
+      label = 'SATIŞ KADEMELERİ AĞIR BASIYOR ↓';
+      tone = 'down3';
+      summary = `Yakın (%${nearImb > 0 ? `+${nearImb}` : nearImb}) ve orta (%${midImb > 0 ? `+${midImb}` : midImb}) kademelerde satış baskısı üstün.`;
+    }
+
+    // Funding + OI + CVD ile Sentez (Füzyon Çıkarımı)
+    const bias15 = a?.bias?.[15]?.score ?? null;
+    const fundApr = a?.fundApr ?? null;
+    const primBps = a?.basisBps ?? null;
+    const oi15 = a?.w?.[15]?.oi ?? null;
+    const cvd15 = a?.w?.[15]?.cvd ?? null;
+    const reg15 = a?.regime?.[15]?.label ?? '—';
+    const crowd = a?.crowd ?? null;
+
+    let fusionLabel = 'DEFTER + POZİSYON DENGEDE';
+    let fusionTone = 'flat';
+    let fusionSummary = 'Defter dengesi ve Funding/OI sinyalleri nötr bölgede; teyitli kırılım izlenmeli.';
+
+    if (bookScore >= 15 && bias15 != null && bias15 >= 15) {
+      fusionLabel = '★ TAM UYUM → YUKARI (DEFTER + OI/AKIŞ)';
+      fusionTone = 'up';
+      fusionSummary = `Alış duvarları (${support.fragility}) + pozitif 15dk eğilim (+${bias15}) aynı yönde; yukarı hareket likiditeyle destekleniyor.`;
+    } else if (bookScore <= -15 && bias15 != null && bias15 <= -15) {
+      fusionLabel = '★ TAM UYUM → AŞAĞI (DEFTER + OI/AKIŞ)';
+      fusionTone = 'down';
+      fusionSummary = `Satış baskısı (${resistance.fragility} direnç) + negatif 15dk eğilim (${bias15}) birleşiyor; aşağı baskı kuvvetli.`;
+    } else if (bookScore >= 18 && cvd15 != null && cvd15 < 0) {
+      fusionLabel = '⚡ EMİLİM (ABSORPSİYON) → TEPKİ ADAYI ↑';
+      fusionTone = 'up2';
+      fusionSummary = `Satıcılar (CVD ${usd(cvd15)}) agresif vuruyor ama alt kademede alış duvarı emiyor; duvar dayanırsa yukarı tepki gelebilir.`;
+    } else if (bookScore <= -18 && cvd15 != null && cvd15 > 0) {
+      fusionLabel = '⚡ DİRENÇTE EMİLİM / RET RİSKİ ↓';
+      fusionTone = 'warn';
+      fusionSummary = `Alıcılar (CVD ${usd(cvd15)}) yukarı zorluyor ancak kalın satış duvarı fiyatı tutuyor; long crowding varsa geri dönüş riski artar.`;
+    } else if (bias15 != null && bias15 >= 20 && support.fragility === 'KIRILGAN') {
+      fusionLabel = '⚠ KIRILGAN YÜKSELİŞ (ALT DESTEK İNCE)';
+      fusionTone = 'warn';
+      fusionSummary = `Fiyat/eğilim yukarı (+${bias15}) fakat alt kademedeki destek ince (${support.strength}/100); ani kâr satışında hızlı sarkma riski var.`;
+    } else if (bias15 != null && bias15 <= -20 && resistance.fragility === 'KIRILGAN') {
+      fusionLabel = '⚠ KIRILGAN DÜŞÜŞ (ÜST DİRENÇ BOŞ)';
+      fusionTone = 'up2';
+      fusionSummary = `Fiyat aşağı (${bias15}) ancak üstteki satış kademesi ince (${resistance.strength}/100); short kapanışında sert sıçrama olabilir.`;
+    }
+
+    return {
+      id: m.spec.id,
+      ticker: m.spec.ticker,
+      name: m.spec.name,
+      coin: m.spec.coin,
+      group: m.spec.group,
+      px: m.ctx?.mark ?? primary.mid,
+      mid: primary.mid,
+      spreadBps: primary.spreadBps,
+      microBps: primary.microBps,
+      maxBps: merged.maxBps,
+      hasWide: Boolean(wide),
+      bands,
+      support,
+      resistance,
+      walls,
+      bookScore,
+      verdict: { code, label, tone, summary },
+      fusion: {
+        label: fusionLabel,
+        tone: fusionTone,
+        summary: fusionSummary,
+        fundApr,
+        primBps,
+        oi15,
+        cvd15,
+        reg15,
+        bias15,
+        crowd,
+      },
+      raw,
+      wide,
+      mergedBids: merged.bids,
+      mergedAsks: merged.asks,
+      updatedAt: primary.at,
+    };
+  }
+
+  let obCache = { at: 0, payload: null };
+  function orderbookSnapshot() {
+    const now = Date.now();
+    if (obCache.payload && now - obCache.at < 800) return obCache.payload;
+    const markets = [];
+    for (const id of BOOK_FOCUS_IDS) {
+      const m = byId.get(id);
+      if (!m) continue;
+      const ob = analyzeOrderbook(m, now);
+      if (ob) markets.push(ob);
+    }
+    const payload = { now, ws: wsStatus, markets };
+    obCache = { at: now, payload };
+    return payload;
+  }
+
   async function start() {
     load();
     connect();
@@ -1603,5 +2023,5 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     process.once('SIGINT', bye);
   }
 
-  return { start, snapshot };
+  return { start, snapshot, orderbookSnapshot };
 }

@@ -1,0 +1,702 @@
+import { useEffect, useMemo, useState } from 'react';
+import { fmtPx, fmtPct, fmtCompact, fmtClock } from './format.js';
+import MarketLogo from './MarketLogo.jsx';
+
+// ───────────────────────── paylaşılan canlı emir defteri deposu ─────────────────────────
+let obState = { data: null, status: 'connecting' };
+const obSubs = new Set();
+let obStarted = false;
+
+function notifyOb() {
+  for (const fn of obSubs) fn();
+}
+
+function ensureObStarted() {
+  if (obStarted || typeof window === 'undefined') return;
+  obStarted = true;
+  let es = null;
+  let lastPushAt = 0;
+
+  const fetchOnce = async () => {
+    try {
+      const r = await fetch('/api/orderbook', { cache: 'no-store' });
+      if (!r.ok) throw new Error(String(r.status));
+      const j = await r.json();
+      obState = {
+        data: j,
+        status: Date.now() - lastPushAt < 3500 ? 'live' : 'polling',
+      };
+      notifyOb();
+    } catch {
+      if (!obState.data) {
+        obState = { ...obState, status: 'error' };
+        notifyOb();
+      }
+    }
+  };
+
+  const openStream = () => {
+    if (typeof EventSource === 'undefined' || es) return;
+    try {
+      const stream = new EventSource('/api/orderbook/stream');
+      es = stream;
+      stream.onmessage = (e) => {
+        try {
+          const j = JSON.parse(e.data);
+          lastPushAt = Date.now();
+          obState = { data: j, status: 'live' };
+          notifyOb();
+        } catch {
+          /* ignore */
+        }
+      };
+      stream.onerror = () => {
+        if (stream.readyState === 2) {
+          stream.close();
+          if (es === stream) es = null;
+        }
+      };
+    } catch {
+      es = null;
+    }
+  };
+
+  fetchOnce();
+  openStream();
+  window.setInterval(() => {
+    if (Date.now() - lastPushAt > 3500) {
+      fetchOnce();
+      if (!es) openStream();
+    }
+  }, 2000);
+}
+
+function useOrderbook() {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    ensureObStarted();
+    const fn = () => setTick((t) => t + 1);
+    obSubs.add(fn);
+    return () => obSubs.delete(fn);
+  }, []);
+  return obState;
+}
+
+// ───────────────────────── yardımcılar ─────────────────────────
+const fin = (x) => typeof x === 'number' && Number.isFinite(x);
+const sgnCls = (x, eps = 0) => (!fin(x) ? 'dim' : x > eps ? 'up' : x < -eps ? 'down' : 'flat');
+const fmtBps = (x, d = 1) => (fin(x) ? `${x > 0 ? '+' : ''}${x.toFixed(d)}` : '—');
+function fmtUsdS(x) {
+  if (!fin(x)) return '—';
+  const s = fmtCompact(Math.abs(x));
+  return (x > 0 ? '+' : x < 0 ? '-' : '') + s;
+}
+
+const TOP_CHIPS = ['xyz100', 'nvda', 'sp500', 'gold', 'aapl', 'msft', 'tsla'];
+
+// Kümülatif Derinlik Dağı & Kalın Duvar Radarı (SVG)
+function DepthChart({ bids, asks, mid, maxBps, support, resistance }) {
+  const W = 620;
+  const H = 192;
+  const padL = 42;
+  const padR = 16;
+  const padT = 20;
+  const padB = 24;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const cx = padL + plotW / 2;
+
+  const span = Math.max(5, maxBps || 20);
+  const maxCum = Math.max(
+    1,
+    bids.length ? bids[bids.length - 1].cum : 0,
+    asks.length ? asks[asks.length - 1].cum : 0
+  );
+
+  const xBid = (bps) => cx - (Math.min(bps, span) / span) * (plotW / 2);
+  const xAsk = (bps) => cx + (Math.min(bps, span) / span) * (plotW / 2);
+  const yCum = (c) => padT + plotH - (c / maxCum) * plotH;
+
+  // Step area paths
+  const buildStep = (arr, xFn) => {
+    if (!arr.length) return { line: '', area: '' };
+    let line = `M${cx.toFixed(1)},${(padT + plotH).toFixed(1)}`;
+    let prevY = padT + plotH;
+    for (const l of arr) {
+      const x = xFn(l.bps);
+      const y = yCum(l.cum);
+      line += ` L${x.toFixed(1)},${prevY.toFixed(1)} L${x.toFixed(1)},${y.toFixed(1)}`;
+      prevY = y;
+    }
+    const lastX = xFn(arr[arr.length - 1].bps);
+    const area = `${line} L${lastX.toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+    return { line, area };
+  };
+
+  const bidPath = buildStep(bids, xBid);
+  const askPath = buildStep(asks, xAsk);
+
+  const ticks = span <= 15 ? [3, 6, 10] : span <= 40 ? [10, 20, 30] : [10, 30, 60];
+  const pickWalls = (arr, xFn) => {
+    const sorted = arr
+      .filter((l) => l.isWall)
+      .sort((a, b) => b.usd - a.usd);
+    const chosen = [];
+    for (const w of sorted) {
+      const wx = xFn(w.bps);
+      if (chosen.every((c) => Math.abs(xFn(c.bps) - wx) >= 38)) chosen.push(w);
+      if (chosen.length >= 4) break;
+    }
+    return chosen;
+  };
+  const wallBids = pickWalls(bids, xBid);
+  const wallAsks = pickWalls(asks, xAsk);
+
+  return (
+    <div className="ob-depth-wrap">
+      <div className="ob-depth-head">
+        <span>Kümülatif Derinlik & Duvar Haritası (±{span.toFixed(0)} bp)</span>
+        <span className="dim">
+          Mid <b style={{ color: 'var(--text)' }}>{fmtPx(mid)}</b> · Maks kümülatif <b>{fmtCompact(maxCum)}</b>
+        </span>
+      </div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="ob-depth-svg" preserveAspectRatio="none" role="img" aria-label="Emir defteri derinlik grafiği">
+        {/* Yatay kılavuz */}
+        {[0.25, 0.5, 0.75, 1].map((f) => {
+          const y = padT + plotH * (1 - f);
+          return (
+            <g key={f}>
+              <line x1={padL} x2={W - padR} y1={y} y2={y} stroke="var(--border)" strokeDasharray="2 3" />
+              <text x={padL - 5} y={y + 3} textAnchor="end" fill="var(--muted)" fontSize="9" fontFamily="var(--font-mono)">
+                {fmtCompact(maxCum * f)}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Kademe aralık çizgileri (Yakın 10bp / Orta 30bp) */}
+        {ticks
+          .filter((t) => t < span * 0.96)
+          .map((t) => {
+            const xl = xBid(t);
+            const xr = xAsk(t);
+            return (
+              <g key={t}>
+                <line x1={xl} x2={xl} y1={padT} y2={padT + plotH} stroke="var(--border)" strokeDasharray={t === 10 ? '4 3' : '2 4'} />
+                <line x1={xr} x2={xr} y1={padT} y2={padT + plotH} stroke="var(--border)" strokeDasharray={t === 10 ? '4 3' : '2 4'} />
+                <text x={xl} y={H - 7} textAnchor="middle" fill="var(--muted)" fontSize="9" fontFamily="var(--font-mono)">
+                  -{t}bp
+                </text>
+                <text x={xr} y={H - 7} textAnchor="middle" fill="var(--muted)" fontSize="9" fontFamily="var(--font-mono)">
+                  +{t}bp
+                </text>
+              </g>
+            );
+          })}
+
+        {/* Hava boşluğu uyarısı (yakın destek veya direnç kırılgansa ince gölge) */}
+        {support?.vacuumNear ? (
+          <rect
+            x={xBid(Math.min(10, span))}
+            y={padT}
+            width={Math.max(4, cx - xBid(Math.min(10, span)))}
+            height={plotH}
+            fill="var(--warn)"
+            fillOpacity="0.08"
+          />
+        ) : null}
+        {resistance?.vacuumNear ? (
+          <rect
+            x={cx}
+            y={padT}
+            width={Math.max(4, xAsk(Math.min(10, span)) - cx)}
+            height={plotH}
+            fill="var(--warn)"
+            fillOpacity="0.08"
+          />
+        ) : null}
+
+        {/* Alış / Satış alanları */}
+        {bidPath.area ? <path d={bidPath.area} fill="var(--up)" fillOpacity="0.18" /> : null}
+        {bidPath.line ? <path d={bidPath.line} fill="none" stroke="var(--up)" strokeWidth="1.8" /> : null}
+        {askPath.area ? <path d={askPath.area} fill="var(--down)" fillOpacity="0.18" /> : null}
+        {askPath.line ? <path d={askPath.line} fill="none" stroke="var(--down)" strokeWidth="1.8" /> : null}
+
+        {/* Kalın Duvar Pinleri */}
+        {wallBids.map((w) => {
+          const x = xBid(w.bps);
+          const y = yCum(w.cum);
+          return (
+            <g key={`wb-${w.px}`}>
+              <line x1={x} x2={x} y1={padT + 8} y2={padT + plotH} stroke="var(--up)" strokeOpacity="0.45" strokeDasharray="2 2" />
+              <circle cx={x} cy={y} r="3.8" fill="var(--up)" stroke="var(--bg)" strokeWidth="1.2" />
+              <text x={x} y={padT + 7} textAnchor="middle" fill="var(--up)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+                {fmtCompact(w.usd)}
+              </text>
+            </g>
+          );
+        })}
+        {wallAsks.map((w) => {
+          const x = xAsk(w.bps);
+          const y = yCum(w.cum);
+          return (
+            <g key={`wa-${w.px}`}>
+              <line x1={x} x2={x} y1={padT + 8} y2={padT + plotH} stroke="var(--down)" strokeOpacity="0.45" strokeDasharray="2 2" />
+              <circle cx={x} cy={y} r="3.8" fill="var(--down)" stroke="var(--bg)" strokeWidth="1.2" />
+              <text x={x} y={padT + 7} textAnchor="middle" fill="var(--down)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+                {fmtCompact(w.usd)}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Orta çizgi (MID) */}
+        <line x1={cx} x2={cx} y1={padT} y2={padT + plotH} stroke="var(--accent)" strokeWidth="1.2" />
+        <text x={cx} y={H - 7} textAnchor="middle" fill="var(--accent)" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)">
+          MID
+        </text>
+      </svg>
+    </div>
+  );
+}
+
+// ───────────────────────── EKRAN: EMİR DEFTERİ & DUVAR RADARI ─────────────────────────
+export default function OrderbookView({ q = '' }) {
+  const { data, status } = useOrderbook();
+  const [selectedId, setSelectedId] = useState('xyz100');
+  const [viewMode, setViewMode] = useState('merged'); // 'merged' | 'raw' | 'wide'
+  const [showFusion, setShowFusion] = useState(true);
+
+  const list = useMemo(() => {
+    if (!data?.markets) return [];
+    const ql = q.trim().toLowerCase();
+    return data.markets.filter((m) => !ql || `${m.ticker} ${m.name} ${m.coin}`.toLowerCase().includes(ql));
+  }, [data, q]);
+
+  const sel = useMemo(() => {
+    if (!data?.markets?.length) return null;
+    return data.markets.find((m) => m.id === selectedId) || list[0] || data.markets[0];
+  }, [data, selectedId, list]);
+
+  if (!data || !sel) {
+    return (
+      <p className="loading">
+        {status === 'error'
+          ? 'Emir defteri sunucusuna ulaşılamadı.'
+          : 'Canlı çift kademeli emir defteri (XYZ100, NVDA, Major Hisseler) bağlanıyor...'}
+      </p>
+    );
+  }
+
+  const activeBids =
+    viewMode === 'raw'
+      ? sel.raw?.bids || []
+      : viewMode === 'wide'
+      ? sel.wide?.bids || sel.raw?.bids || []
+      : sel.mergedBids || [];
+  const activeAsks =
+    viewMode === 'raw'
+      ? sel.raw?.asks || []
+      : viewMode === 'wide'
+      ? sel.wide?.asks || sel.raw?.asks || []
+      : sel.mergedAsks || [];
+  const activeMaxBps =
+    viewMode === 'raw'
+      ? sel.raw?.spanBps || 10
+      : viewMode === 'wide'
+      ? sel.wide?.spanBps || sel.maxBps
+      : sel.maxBps;
+
+  const maxBidUsd = Math.max(1, ...activeBids.map((l) => l.usd));
+  const maxAskUsd = Math.max(1, ...activeAsks.map((l) => l.usd));
+
+  return (
+    <div className="radar ob-screen">
+      {/* Üst Kontrol Şeridi */}
+      <div className="ob-bar">
+        <span className={`status ${status === 'live' ? 'live' : 'polling'}`}>
+          DEFTER {status === 'live' ? 'CANLI (WS)' : status.toUpperCase()}
+        </span>
+        <span className="sep">·</span>
+
+        <div className="evo-core-btns" role="group" aria-label="Hızlı ürün seç">
+          {TOP_CHIPS.map((id) => {
+            const m = data.markets.find((x) => x.id === id);
+            if (!m) return null;
+            return (
+              <button
+                key={id}
+                type="button"
+                className={`rd-focuschip ${sel.id === id ? 'active' : ''}`}
+                onClick={() => setSelectedId(id)}
+              >
+                <MarketLogo id={m.id} ticker={m.ticker} coin={m.coin} size={14} />
+                <b>{m.ticker}</b>
+                <span className={sgnCls(m.bookScore, 10)}>{m.bookScore > 0 ? `+${m.bookScore}` : m.bookScore}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <span className="rd-spacer" />
+
+        <div className="rd-fbtns" role="group" aria-label="Kademe çözünürlüğü">
+          {[
+            ['merged', 'Birleşik'],
+            ['raw', `Yakın (±${fin(sel.raw?.spanBps) ? Math.round(sel.raw.spanBps) : '—'}bp)`],
+            ['wide', `Geniş (±${fin(sel.wide?.spanBps) ? Math.round(sel.wide.spanBps) : '—'}bp)`],
+          ].map(([id, lbl]) => (
+            <button key={id} type="button" className={`rd-fbtn ${viewMode === id ? 'active' : ''}`} onClick={() => setViewMode(id)}>
+              {lbl}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className={`textbtn ${showFusion ? 'on' : ''}`}
+          onClick={() => setShowFusion((v) => !v)}
+          title="Defter öngörüsünü Funding, OI ve CVD ile birleştir"
+        >
+          Fund+OI: {showFusion ? 'Açık' : 'Kapalı'}
+        </button>
+      </div>
+
+      {/* 3 Sütunlu Tek Ekran Çalışma Alanı */}
+      <div className="ob-main">
+        {/* SOL SÜTUN: Major Defter Tarayıcısı (XYZ100, NVDA, SP500, GOLD, Major Tech) */}
+        <aside className="ob-scanner">
+          <div className="ob-pane-head">
+            <span>MAJOR DEFTER ({list.length})</span>
+            <span className="dim">
+              {new Date(data.now).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour12: false })} TRT
+            </span>
+          </div>
+          <div className="ob-scan-list">
+            {list.map((m) => {
+              const nearB = m.support.nearWall;
+              const nearA = m.resistance.nearWall;
+              const topW =
+                nearB && nearA
+                  ? nearB.usd >= nearA.usd
+                    ? { side: 'B', ...nearB }
+                    : { side: 'A', ...nearA }
+                  : nearB
+                  ? { side: 'B', ...nearB }
+                  : nearA
+                  ? { side: 'A', ...nearA }
+                  : m.walls?.[0]
+                  ? { side: m.walls[0].side === 'bid' ? 'B' : 'A', ...m.walls[0] }
+                  : null;
+              const bidPct = Math.round(((m.bookScore + 100) / 200) * 100);
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`ob-scan-row ${sel.id === m.id ? 'active' : ''} ${m.id === 'xyz100' || m.id === 'nvda' ? 'hot-asset' : ''}`}
+                  onClick={() => setSelectedId(m.id)}
+                >
+                  <div className="ob-scan-top">
+                    <span className="tk-cell">
+                      <MarketLogo id={m.id} ticker={m.ticker} coin={m.coin} size={15} />
+                      <b className="rd-tk">{m.ticker}</b>
+                      {m.id === 'xyz100' || m.id === 'nvda' ? <span className="ob-star">★</span> : null}
+                    </span>
+                    <span style={{ fontWeight: 700 }}>{fmtPx(m.px)}</span>
+                    <span className={`ob-score ${sgnCls(m.bookScore, 10)}`}>
+                      {m.bookScore > 0 ? `+${m.bookScore}` : m.bookScore}
+                    </span>
+                  </div>
+                  <div className="ob-mini-tug">
+                    <div className="ob-tug-b" style={{ width: `${bidPct}%` }} />
+                    <div className="ob-tug-a" style={{ width: `${100 - bidPct}%` }} />
+                  </div>
+                  <div className="ob-scan-bot">
+                    <span>
+                      Destek <b className={m.support.fragilityTone}>{m.support.fragility}</b> · Direnç{' '}
+                      <b className={m.resistance.fragilityTone}>{m.resistance.fragility}</b>
+                    </span>
+                    {topW ? (
+                      <span className={topW.side === 'B' ? 'up' : 'down'}>
+                        {topW.side === 'B' ? 'Alış' : 'Satış'} {topW.side === 'B' ? '-' : '+'}
+                        {topW.bps}bp {fmtCompact(topW.usd)}
+                      </span>
+                    ) : null}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+
+        {/* ORTA SÜTUN: Kümülatif Derinlik Haritası + Çift Taraflı Canlı Kademe Tablosu */}
+        <section className="ob-center">
+          <DepthChart
+            bids={activeBids}
+            asks={activeAsks}
+            mid={sel.mid}
+            maxBps={activeMaxBps}
+            support={sel.support}
+            resistance={sel.resistance}
+          />
+
+          <div className="ob-ladders">
+            {/* Alış (Destek) Kademeleri */}
+            <div className="ob-ladder-col">
+              <div className="ob-lad-head up">
+                <span>ALIŞ KADEMELERİ (DESTEK)</span>
+                <span>Toplam {fmtCompact(activeBids[activeBids.length - 1]?.cum || 0)}</span>
+              </div>
+              <div className="ob-lad-scroll">
+                <table className="ob-lad-table">
+                  <thead>
+                    <tr>
+                      <th>Mesafe</th>
+                      <th>Fiyat</th>
+                      <th>Emir $</th>
+                      <th>Kümülatif</th>
+                      <th style={{ textAlign: 'left' }}>Durum</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeBids.slice(0, 22).map((l, idx) => (
+                      <tr key={`b-${l.px}-${idx}`} className={l.isWall ? 'ob-wall-row up' : ''}>
+                        <td className="num dim">-{l.bps.toFixed(1)}bp</td>
+                        <td className="num up" style={{ fontWeight: l.isWall ? 800 : 600 }}>
+                          {fmtPx(l.px)}
+                        </td>
+                        <td className="num ob-barcell">
+                          <span className="ob-bgbar up" style={{ width: `${Math.min(100, (l.usd / maxBidUsd) * 100)}%` }} />
+                          <span>{fmtCompact(l.usd)}</span>
+                        </td>
+                        <td className="num dim">{fmtCompact(l.cum)}</td>
+                        <td style={{ textAlign: 'left' }}>
+                          {l.isWall ? (
+                            <span className={`rd-pill ${l.persistent ? 'up' : 'up2'}`} title={`Medyanın ${l.mult}× katı · ${l.ageSec} sn`}>
+                              {l.persistent ? 'SAĞLAM DUVAR' : 'KALIN'} {l.ageSec > 0 ? `${l.ageSec}s` : ''}
+                            </span>
+                          ) : (
+                            <span className="dim" style={{ fontSize: 9.5 }}>
+                              {l.zone}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Satış (Direnç) Kademeleri */}
+            <div className="ob-ladder-col">
+              <div className="ob-lad-head down">
+                <span>SATIŞ KADEMELERİ (DİRENÇ)</span>
+                <span>Toplam {fmtCompact(activeAsks[activeAsks.length - 1]?.cum || 0)}</span>
+              </div>
+              <div className="ob-lad-scroll">
+                <table className="ob-lad-table">
+                  <thead>
+                    <tr>
+                      <th>Mesafe</th>
+                      <th>Fiyat</th>
+                      <th>Emir $</th>
+                      <th>Kümülatif</th>
+                      <th style={{ textAlign: 'left' }}>Durum</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeAsks.slice(0, 22).map((l, idx) => (
+                      <tr key={`a-${l.px}-${idx}`} className={l.isWall ? 'ob-wall-row down' : ''}>
+                        <td className="num dim">+{l.bps.toFixed(1)}bp</td>
+                        <td className="num down" style={{ fontWeight: l.isWall ? 800 : 600 }}>
+                          {fmtPx(l.px)}
+                        </td>
+                        <td className="num ob-barcell">
+                          <span className="ob-bgbar down" style={{ width: `${Math.min(100, (l.usd / maxAskUsd) * 100)}%` }} />
+                          <span>{fmtCompact(l.usd)}</span>
+                        </td>
+                        <td className="num dim">{fmtCompact(l.cum)}</td>
+                        <td style={{ textAlign: 'left' }}>
+                          {l.isWall ? (
+                            <span className={`rd-pill ${l.persistent ? 'down' : 'down2'}`} title={`Medyanın ${l.mult}× katı · ${l.ageSec} sn`}>
+                              {l.persistent ? 'SAĞLAM DUVAR' : 'KALIN'} {l.ageSec > 0 ? `${l.ageSec}s` : ''}
+                            </span>
+                          ) : (
+                            <span className="dim" style={{ fontSize: 9.5 }}>
+                              {l.zone}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* SAĞ SÜTUN: Defter Öngörüsü · Funding/OI Sentezi · 3 Kademe Bandı · Destek/Direnç Kırılganlık */}
+        <aside className="ob-insights">
+          {/* 1. Saf Emir Defteri Öngörüsü */}
+          <div className={`evo-card evo-verdict-card ${sel.verdict.tone}`}>
+            <div className="ob-ins-head">
+              <div className="tk-cell">
+                <MarketLogo id={sel.id} ticker={sel.ticker} coin={sel.coin} size={22} />
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <b style={{ fontSize: 14, color: 'var(--ticker)' }}>{sel.ticker}</b>
+                    <span style={{ fontWeight: 700 }}>{fmtPx(sel.px)}</span>
+                    <span className="dim">Spread {sel.spreadBps}bp</span>
+                  </div>
+                  <div className="dim" style={{ fontSize: 10 }}>
+                    {sel.name} · Mikrokayma <b className={sgnCls(sel.microBps, 0.1)}>{fmtBps(sel.microBps, 2)} bp</b> · Skor{' '}
+                    <b className={sgnCls(sel.bookScore, 10)}>{sel.bookScore > 0 ? `+${sel.bookScore}` : sel.bookScore}</b>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className={`evo-big-verdict ${sel.verdict.tone}`}>{sel.verdict.label}</div>
+            <p className="evo-reason">{sel.verdict.summary}</p>
+          </div>
+
+          {/* 2. Funding + OI + CVD Sentezi (opsiyonel toggle) */}
+          {showFusion ? (
+            <div className={`evo-card evo-verdict-card ${sel.fusion.tone}`}>
+              <div className="evo-card-t">
+                <span>Defter + Funding / OI Sentezi</span>
+                <span className="dim">Rejim: {sel.fusion.reg15}</span>
+              </div>
+              <div className={`ob-fusion-title ${sel.fusion.tone}`}>{sel.fusion.label}</div>
+              <p className="evo-reason">{sel.fusion.summary}</p>
+              <div className="ob-fstats">
+                <span>
+                  Fund <b>{fmtPct(sel.fusion.fundApr, 1)}</b>
+                </span>
+                <span>
+                  Prim <b className={sgnCls(sel.fusion.primBps)}>{fmtBps(sel.fusion.primBps)}bp</b>
+                </span>
+                <span>
+                  OI 15dk <b className={sgnCls(sel.fusion.oi15)}>{fmtPct(sel.fusion.oi15, 2)}</b>
+                </span>
+                <span>
+                  CVD <b className={sgnCls(sel.fusion.cvd15)}>{fmtUsdS(sel.fusion.cvd15)}</b>
+                </span>
+              </div>
+            </div>
+          ) : null}
+
+          {/* 3. 3 Kademe Aralığı Denge Matrisi (Yakın / Orta / Uzak) */}
+          <div className="evo-card">
+            <div className="evo-card-t">
+              <span>Kademe Aralığı Dağılımı (Yakın · Orta · Uzak)</span>
+              <span className="dim">Kapsam ±{sel.maxBps}bp</span>
+            </div>
+            <div className="ob-bands">
+              {sel.bands.map((b) => {
+                const tot = b.bidUsd + b.askUsd;
+                const bidPct = tot > 0 ? Math.round((b.bidUsd / tot) * 100) : 50;
+                return (
+                  <div key={b.id} className={`ob-band ${!b.covered ? 'dim' : ''}`}>
+                    <div className="ob-band-h">
+                      <b>{b.label}</b>
+                      <span className={sgnCls(b.imb, 8)}>{tot > 0 ? `${b.imb > 0 ? '+' : ''}${b.imb}%` : 'veri dışı'}</span>
+                    </div>
+                    <div className="ob-band-bar">
+                      <div className="ob-tug-b" style={{ width: `${bidPct}%` }} />
+                      <div className="ob-tug-a" style={{ width: `${100 - bidPct}%` }} />
+                    </div>
+                    <div className="ob-band-nums">
+                      <span className="up">Alış {fmtCompact(b.bidUsd)}</span>
+                      <span className="down">Satış {fmtCompact(b.askUsd)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 4. Destek & Direnç Kuvvet / Kırılganlık */}
+          <div className="ob-sr-grid">
+            <div className="evo-card">
+              <div className="evo-card-t">
+                <span className="up">DESTEK KUVVETİ</span>
+                <span className={`rd-pill ${sel.support.fragilityTone}`}>{sel.support.fragility}</span>
+              </div>
+              <div className="ob-sr-score up">
+                {sel.support.strength}
+                <small className="dim">/100</small>
+              </div>
+              <div className="ob-sr-meta">
+                <span>Yakın pay: %{sel.support.nearSharePct}</span>
+                <span>Tek duvar: %{sel.support.concentrationPct}</span>
+              </div>
+              {sel.support.vacuumNear ? <span className="rd-pill warn">⚠ Yakın destek boşluğu</span> : null}
+              {sel.support.singleWallFragile ? <span className="rd-pill down2">⚠ Tek emre bağımlı</span> : null}
+              {sel.support.topWall ? (
+                <div className="ob-topwall up">
+                  Ana duvar: <b>{fmtPx(sel.support.topWall.px)}</b> (-{sel.support.topWall.bps}bp · {fmtCompact(sel.support.topWall.usd)})
+                </div>
+              ) : null}
+            </div>
+
+            <div className="evo-card">
+              <div className="evo-card-t">
+                <span className="down">DİRENÇ KUVVETİ</span>
+                <span className={`rd-pill ${sel.resistance.fragilityTone}`}>{sel.resistance.fragility}</span>
+              </div>
+              <div className="ob-sr-score down">
+                {sel.resistance.strength}
+                <small className="dim">/100</small>
+              </div>
+              <div className="ob-sr-meta">
+                <span>Yakın pay: %{sel.resistance.nearSharePct}</span>
+                <span>Tek duvar: %{sel.resistance.concentrationPct}</span>
+              </div>
+              {sel.resistance.vacuumNear ? <span className="rd-pill warn">⚠ Yakın direnç boşluğu</span> : null}
+              {sel.resistance.singleWallFragile ? <span className="rd-pill down2">⚠ Tek emre bağımlı</span> : null}
+              {sel.resistance.topWall ? (
+                <div className="ob-topwall down">
+                  Ana duvar: <b>{fmtPx(sel.resistance.topWall.px)}</b> (+{sel.resistance.topWall.bps}bp · {fmtCompact(sel.resistance.topWall.usd)})
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {/* 5. En Önemli Kalın Emir Duvarları */}
+          <div className="evo-card">
+            <div className="evo-card-t">
+              <span>En Kalın Emir Duvarları (Yakın & Uzak)</span>
+              <span className="dim">Medyan ≥2.3×</span>
+            </div>
+            <div className="ob-walls-list">
+              {sel.walls.length === 0 ? (
+                <span className="dim" style={{ fontSize: 10.5 }}>
+                  Belirgin tekil duvar yok — likidite dengeli dağılmış.
+                </span>
+              ) : (
+                sel.walls.slice(0, 6).map((w, i) => (
+                  <div key={`wl-${w.side}-${w.px}-${i}`} className="ob-wall-item">
+                    <span className={`rd-pill ${w.side === 'bid' ? 'up' : 'down'}`}>
+                      {w.side === 'bid' ? 'DESTEK' : 'DİRENÇ'}
+                    </span>
+                    <span className="dim">{w.zone}</span>
+                    <b>{fmtPx(w.px)}</b>
+                    <span className={w.side === 'bid' ? 'up' : 'down'}>
+                      {w.side === 'bid' ? '-' : '+'}
+                      {w.bps}bp
+                    </span>
+                    <b>{fmtCompact(w.usd)}</b>
+                    <span className="dim">{w.persistent ? `${w.ageSec}s ✓` : `${w.mult}×`}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}

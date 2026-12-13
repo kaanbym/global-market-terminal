@@ -125,18 +125,34 @@ const radar = createRadar({
 });
 radar.start().catch((err) => console.error('[radar] başlatma hatası:', err));
 const radarClients = new Set();
+const orderbookClients = new Set();
 setInterval(() => {
-  if (radarClients.size === 0) return;
-  const msg = `data: ${JSON.stringify(radar.snapshot())}\n\n`;
-  for (const res of radarClients) {
-    if (res.destroyed || res.writableEnded) {
-      radarClients.delete(res);
-      continue;
+  if (radarClients.size > 0) {
+    const msg = `data: ${JSON.stringify(radar.snapshot())}\n\n`;
+    for (const res of radarClients) {
+      if (res.destroyed || res.writableEnded) {
+        radarClients.delete(res);
+        continue;
+      }
+      try {
+        res.write(msg);
+      } catch {
+        radarClients.delete(res);
+      }
     }
-    try {
-      res.write(msg);
-    } catch {
-      radarClients.delete(res);
+  }
+  if (orderbookClients.size > 0) {
+    const msg = `data: ${JSON.stringify(radar.orderbookSnapshot())}\n\n`;
+    for (const res of orderbookClients) {
+      if (res.destroyed || res.writableEnded) {
+        orderbookClients.delete(res);
+        continue;
+      }
+      try {
+        res.write(msg);
+      } catch {
+        orderbookClients.delete(res);
+      }
     }
   }
 }, 1000);
@@ -359,6 +375,28 @@ const server = http.createServer(async (req, res) => {
     res.write(`retry: 3000\ndata: ${JSON.stringify(radar.snapshot())}\n\n`);
     radarClients.add(res);
     const cleanup = () => radarClients.delete(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    return;
+  }
+
+  if (url.pathname === '/api/orderbook') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(radar.orderbookSnapshot()));
+    return;
+  }
+
+  if (url.pathname === '/api/orderbook/stream') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(`retry: 3000\ndata: ${JSON.stringify(radar.orderbookSnapshot())}\n\n`);
+    orderbookClients.add(res);
+    const cleanup = () => orderbookClients.delete(res);
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
