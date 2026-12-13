@@ -65,10 +65,11 @@ export const THEMES = [
 ];
 
 export const LAYOUTS = [
-  { id: 'radar', label: 'Pozisyon Radarı' },
+  { id: 'radar', label: 'Radar' },
+  { id: 'xyz100', label: '★ XYZ100' },
   { id: 'orderbook', label: 'Emir Defteri' },
-  { id: 'evolution', label: 'Evrim Haritası' },
-  { id: 'table', label: 'Fiyat Ekranı' },
+  { id: 'evolution', label: 'Evrim' },
+  { id: 'table', label: 'Fiyatlar' },
   { id: 'overview', label: 'Özet & Makas' },
   { id: 'alerts', label: 'Alarmlar' },
   { id: 'bento', label: 'Heatmap' },

@@ -126,6 +126,7 @@ const radar = createRadar({
 radar.start().catch((err) => console.error('[radar] başlatma hatası:', err));
 const radarClients = new Set();
 const orderbookClients = new Set();
+const xyzClients = new Set();
 setInterval(() => {
   if (radarClients.size > 0) {
     const msg = `data: ${JSON.stringify(radar.snapshot())}\n\n`;
@@ -152,6 +153,23 @@ setInterval(() => {
         res.write(msg);
       } catch {
         orderbookClients.delete(res);
+      }
+    }
+  }
+  if (xyzClients.size > 0) {
+    const snap = radar.xyz100Snapshot();
+    if (snap) {
+      const msg = `data: ${JSON.stringify(snap)}\n\n`;
+      for (const res of xyzClients) {
+        if (res.destroyed || res.writableEnded) {
+          xyzClients.delete(res);
+          continue;
+        }
+        try {
+          res.write(msg);
+        } catch {
+          xyzClients.delete(res);
+        }
       }
     }
   }
@@ -415,6 +433,29 @@ const server = http.createServer(async (req, res) => {
     res.write(`retry: 3000\ndata: ${JSON.stringify(radar.orderbookSnapshot())}\n\n`);
     orderbookClients.add(res);
     const cleanup = () => orderbookClients.delete(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    return;
+  }
+
+  if (url.pathname === '/api/xyz100') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(radar.xyz100Snapshot() || { loading: true }));
+    return;
+  }
+
+  if (url.pathname === '/api/xyz100/stream') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const snap = radar.xyz100Snapshot();
+    if (snap) res.write(`retry: 3000\ndata: ${JSON.stringify(snap)}\n\n`);
+    xyzClients.add(res);
+    const cleanup = () => xyzClients.delete(res);
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);

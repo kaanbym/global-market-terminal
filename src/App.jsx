@@ -3,6 +3,7 @@ import { GROUPS, LAYOUTS, MARKETS, THEMES, tradeUrl } from './markets.js';
 import RadarView, { RadarAlertsView, RadarOverviewView, useRadar } from './Radar.jsx';
 import EvolutionMapView from './EvolutionMap.jsx';
 import OrderbookView from './OrderbookView.jsx';
+import Xyz100View from './Xyz100View.jsx';
 import MarketLogo from './MarketLogo.jsx';
 import {
   addWatchCoin,
@@ -813,7 +814,12 @@ export default function App() {
   const activeCount = [...MARKETS, ...st.watchlist].filter((m) => st.present[m.id]).length;
   const alertCount = radar.data?.events?.length || 0;
   const isRadarScreen =
-    layout === 'radar' || layout === 'orderbook' || layout === 'evolution' || layout === 'overview' || layout === 'alerts';
+    layout === 'radar' ||
+    layout === 'xyz100' ||
+    layout === 'orderbook' ||
+    layout === 'evolution' ||
+    layout === 'overview' ||
+    layout === 'alerts';
   const statusLabel =
     st.status === 'live'
       ? 'HL WS'
@@ -968,6 +974,7 @@ export default function App() {
 
       <main className="workspace">
         {layout === 'radar' ? <RadarView q={filter} onNavigate={setLayoutPref} /> : null}
+        {layout === 'xyz100' ? <Xyz100View /> : null}
         {layout === 'orderbook' ? <OrderbookView q={filter} /> : null}
         {layout === 'evolution' ? <EvolutionMapView q={filter} /> : null}
         {layout === 'overview' ? <RadarOverviewView /> : null}

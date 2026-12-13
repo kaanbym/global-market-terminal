@@ -1,0 +1,640 @@
+import { useEffect, useState } from 'react';
+import { fmtPx, fmtPct, fmtCompact } from './format.js';
+import MarketLogo from './MarketLogo.jsx';
+
+// ───────────────────────── paylaşılan canlı XYZ100 veri deposu ─────────────────────────
+let xyzState = { data: null, status: 'connecting' };
+const xyzSubs = new Set();
+let xyzStarted = false;
+
+function notifyXyz() {
+  for (const fn of xyzSubs) fn();
+}
+
+function ensureXyzStarted() {
+  if (xyzStarted || typeof window === 'undefined') return;
+  xyzStarted = true;
+  let es = null;
+  let lastPushAt = 0;
+
+  const fetchOnce = async () => {
+    try {
+      const r = await fetch('/api/xyz100', { cache: 'no-store' });
+      if (!r.ok) throw new Error(String(r.status));
+      const j = await r.json();
+      if (j && !j.loading) {
+        xyzState = { data: j, status: Date.now() - lastPushAt < 3500 ? 'live' : 'polling' };
+        notifyXyz();
+      }
+    } catch {
+      if (!xyzState.data) {
+        xyzState = { ...xyzState, status: 'error' };
+        notifyXyz();
+      }
+    }
+  };
+
+  const openStream = () => {
+    if (typeof EventSource === 'undefined' || es) return;
+    try {
+      const stream = new EventSource('/api/xyz100/stream');
+      es = stream;
+      stream.onmessage = (e) => {
+        try {
+          const j = JSON.parse(e.data);
+          if (j && !j.loading) {
+            lastPushAt = Date.now();
+            xyzState = { data: j, status: 'live' };
+            notifyXyz();
+          }
+        } catch {
+          /* ignore */
+        }
+      };
+      stream.onerror = () => {
+        if (stream.readyState === 2) {
+          stream.close();
+          if (es === stream) es = null;
+        }
+      };
+    } catch {
+      es = null;
+    }
+  };
+
+  fetchOnce();
+  openStream();
+  window.setInterval(() => {
+    if (Date.now() - lastPushAt > 3500) {
+      fetchOnce();
+      if (!es) openStream();
+    }
+  }, 2000);
+}
+
+function useXyz100() {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    ensureXyzStarted();
+    const fn = () => setTick((t) => t + 1);
+    xyzSubs.add(fn);
+    return () => xyzSubs.delete(fn);
+  }, []);
+  return xyzState;
+}
+
+// ───────────────────────── yardımcılar ─────────────────────────
+const fin = (x) => typeof x === 'number' && Number.isFinite(x);
+const sgnCls = (x, eps = 0) => (!fin(x) ? 'dim' : x > eps ? 'up' : x < -eps ? 'down' : 'flat');
+const fmtBps = (x, d = 1) => (fin(x) ? `${x > 0 ? '+' : ''}${x.toFixed(d)}` : '—');
+function fmtUsdS(x) {
+  if (!fin(x)) return '—';
+  const s = fmtCompact(Math.abs(x));
+  return (x > 0 ? '+' : x < 0 ? '-' : '') + s;
+}
+function fmtHHMM(t) {
+  if (!t) return '';
+  return new Date(t).toLocaleTimeString('tr-TR', {
+    timeZone: 'Europe/Istanbul',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+// ───────────────────────── Canlı 1dk / 5dk Mum Grafiği (SVG) ─────────────────────────
+function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
+  const [hoverIdx, setHoverIdx] = useState(null);
+  const bars = series?.bars || [];
+  const W = 640;
+  const H = 250;
+  const padL = 8;
+  const padR = 58;
+  const padT = 14;
+  const padB = 22;
+  const volH = 38;
+  const plotW = W - padL - padR;
+  const priceH = H - padT - padB - volH - 6;
+
+  if (bars.length < 3) {
+    return (
+      <div className="xyz-chart-empty dim">
+        1dk / 5dk mum geçmişi yükleniyor...
+      </div>
+    );
+  }
+
+  let minP = Math.min(...bars.map((b) => b.l));
+  let maxP = Math.max(...bars.map((b) => b.h));
+  if (fin(vwap) && Math.abs((vwap - currentPx) / currentPx) < 0.008) {
+    minP = Math.min(minP, vwap);
+    maxP = Math.max(maxP, vwap);
+  }
+  if (showWalls) {
+    if (fin(nearSup?.px) && Math.abs((nearSup.px - currentPx) / currentPx) < 0.008) minP = Math.min(minP, nearSup.px);
+    if (fin(nearRes?.px) && Math.abs((nearRes.px - currentPx) / currentPx) < 0.008) maxP = Math.max(maxP, nearRes.px);
+  }
+  const padSpan = (maxP - minP || currentPx * 0.001) * 0.08;
+  minP -= padSpan;
+  maxP += padSpan;
+  const spanP = maxP - minP || 1;
+  const maxV = Math.max(1, ...bars.map((b) => b.v || 0));
+
+  const stepX = plotW / bars.length;
+  const candleW = Math.max(2.5, Math.min(8, stepX * 0.66));
+  const xAt = (i) => padL + (i + 0.5) * stepX;
+  const yAt = (p) => padT + ((maxP - p) / spanP) * priceH;
+  const yVol = (v) => padT + priceH + 6 + volH - (v / maxV) * volH;
+
+  const linePath = (key) =>
+    bars
+      .map((b, i) => (fin(b[key]) ? `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(b[key]).toFixed(1)}` : ''))
+      .filter(Boolean)
+      .join(' ');
+
+  const e9Path = linePath('e9');
+  const e21Path = linePath('e21');
+  const hb = hoverIdx != null ? bars[hoverIdx] : bars[bars.length - 1];
+
+  const yTicks = [0, 0.33, 0.66, 1].map((f) => maxP - f * spanP);
+  const xTicks = [0, Math.floor(bars.length * 0.25), Math.floor(bars.length * 0.5), Math.floor(bars.length * 0.75), bars.length - 1];
+
+  return (
+    <div className="xyz-chart-box">
+      <div className="xyz-chart-ohlc">
+        <span className="dim">{fmtHHMM(hb.t)}</span>
+        <span>
+          A <b>{fmtPx(hb.o)}</b>
+        </span>
+        <span>
+          Y <b className="up">{fmtPx(hb.h)}</b>
+        </span>
+        <span>
+          D <b className="down">{fmtPx(hb.l)}</b>
+        </span>
+        <span>
+          K <b className={hb.c >= hb.o ? 'up' : 'down'}>{fmtPx(hb.c)}</b>
+        </span>
+        <span className="dim">Hacim {fmtCompact(hb.v)}</span>
+        <span style={{ color: 'var(--warn)' }}>EMA9 {fmtPx(series.ema9)}</span>
+        <span style={{ color: 'var(--blue)' }}>EMA21 {fmtPx(series.ema21)}</span>
+      </div>
+
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="xyz-chart-svg"
+        preserveAspectRatio="none"
+        onMouseLeave={() => setHoverIdx(null)}
+        onMouseMove={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const relX = ((e.clientX - rect.left) / rect.width) * W - padL;
+          const idx = Math.max(0, Math.min(bars.length - 1, Math.floor(relX / stepX)));
+          setHoverIdx(idx);
+        }}
+      >
+        {/* Fiyat ızgarası */}
+        {yTicks.map((p, k) => {
+          const y = yAt(p);
+          return (
+            <g key={k}>
+              <line x1={padL} x2={padL + plotW} y1={y} y2={y} stroke="var(--border)" strokeDasharray="2 3" />
+              <text x={W - 4} y={y + 3} textAnchor="end" fill="var(--muted)" fontSize="9" fontFamily="var(--font-mono)">
+                {fmtPx(p)}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Gün İçi VWAP çizgisi */}
+        {fin(vwap) && vwap >= minP && vwap <= maxP ? (
+          <g>
+            <line x1={padL} x2={padL + plotW} y1={yAt(vwap)} y2={yAt(vwap)} stroke="var(--accent)" strokeWidth="1.2" strokeDasharray="5 3" />
+            <text x={padL + 6} y={yAt(vwap) + 10} fill="var(--accent)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+              VWAP {fmtPx(vwap)}
+            </text>
+          </g>
+        ) : null}
+
+        {/* Yakın Emir Defteri Duvarları */}
+        {showWalls && fin(nearRes?.px) && nearRes.px >= minP && nearRes.px <= maxP ? (
+          <g>
+            <line x1={padL} x2={padL + plotW} y1={yAt(nearRes.px)} y2={yAt(nearRes.px)} stroke="var(--down)" strokeWidth="1" strokeDasharray="3 2" />
+            <text x={padL + plotW - 4} y={yAt(nearRes.px) - 3} textAnchor="end" fill="var(--down)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+              DİRENÇ DUVARI {fmtPx(nearRes.px)} ({fmtCompact(nearRes.usd)})
+            </text>
+          </g>
+        ) : null}
+        {showWalls && fin(nearSup?.px) && nearSup.px >= minP && nearSup.px <= maxP ? (
+          <g>
+            <line x1={padL} x2={padL + plotW} y1={yAt(nearSup.px)} y2={yAt(nearSup.px)} stroke="var(--up)" strokeWidth="1" strokeDasharray="3 2" />
+            <text x={padL + plotW - 4} y={yAt(nearSup.px) + 9} textAnchor="end" fill="var(--up)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+              DESTEK DUVARI {fmtPx(nearSup.px)} ({fmtCompact(nearSup.usd)})
+            </text>
+          </g>
+        ) : null}
+
+        {/* Hacim çubukları */}
+        <line x1={padL} x2={padL + plotW} y1={padT + priceH + 3} y2={padT + priceH + 3} stroke="var(--border)" />
+        {bars.map((b, i) => {
+          const x = xAt(i);
+          const up = b.c >= b.o;
+          const vy = yVol(b.v || 0);
+          const vh = Math.max(1, padT + priceH + 6 + volH - vy);
+          return (
+            <rect
+              key={`v-${b.t}`}
+              x={x - candleW / 2}
+              y={vy}
+              width={candleW}
+              height={vh}
+              fill={up ? 'var(--up)' : 'var(--down)'}
+              fillOpacity={hoverIdx === i ? 0.6 : 0.25}
+            />
+          );
+        })}
+
+        {/* Mumlar (Fitil + Gövde) */}
+        {bars.map((b, i) => {
+          const x = xAt(i);
+          const up = b.c >= b.o;
+          const col = up ? 'var(--up)' : 'var(--down)';
+          const yH = yAt(b.h);
+          const yL = yAt(b.l);
+          const yO = yAt(b.o);
+          const yC = yAt(b.c);
+          const top = Math.min(yO, yC);
+          const bh = Math.max(1.5, Math.abs(yC - yO));
+          return (
+            <g key={`c-${b.t}`}>
+              <line x1={x} x2={x} y1={yH} y2={yL} stroke={col} strokeWidth={hoverIdx === i ? 1.8 : 1.1} />
+              <rect x={x - candleW / 2} y={top} width={candleW} height={bh} fill={col} stroke={hoverIdx === i ? 'var(--text)' : 'none'} strokeWidth="0.8" />
+            </g>
+          );
+        })}
+
+        {/* EMA9 & EMA21 */}
+        {e21Path ? <path d={e21Path} fill="none" stroke="var(--blue)" strokeWidth="1.25" strokeOpacity="0.85" /> : null}
+        {e9Path ? <path d={e9Path} fill="none" stroke="var(--warn)" strokeWidth="1.35" strokeOpacity="0.92" /> : null}
+
+        {/* Anlık fiyat çizgisi */}
+        {fin(currentPx) && currentPx >= minP && currentPx <= maxP ? (
+          <g>
+            <line x1={padL} x2={padL + plotW} y1={yAt(currentPx)} y2={yAt(currentPx)} stroke="var(--text)" strokeOpacity="0.4" strokeDasharray="2 2" />
+            <rect x={padL + plotW + 2} y={yAt(currentPx) - 7} width={54} height={14} rx="2" fill="var(--accent)" />
+            <text x={padL + plotW + 29} y={yAt(currentPx) + 3} textAnchor="middle" fill="var(--accent-fg)" fontSize="9" fontWeight="800" fontFamily="var(--font-mono)">
+              {fmtPx(currentPx)}
+            </text>
+          </g>
+        ) : null}
+
+        {/* Zaman ekseni */}
+        {xTicks.map((idx, k) => (
+          <text key={k} x={xAt(idx)} y={H - 5} textAnchor="middle" fill="var(--muted)" fontSize="9" fontFamily="var(--font-mono)">
+            {fmtHHMM(bars[idx]?.t)}
+          </text>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
+// ───────────────────────── EKRAN: ★ XYZ100 (NASDAQ 100) ÖZEL KOKPİTİ ─────────────────────────
+export default function Xyz100View() {
+  const { data, status } = useXyz100();
+  const [tf, setTf] = useState('m1'); // 'm1' | 'm5'
+  const [showWalls, setShowWalls] = useState(true);
+
+  if (!data || !data.horizons) {
+    return (
+      <p className="loading">
+        {status === 'error'
+          ? 'XYZ100 canlı motoruna ulaşılamadı.'
+          : 'XYZ100 (Nasdaq 100) canlı 1dk/5dk mumları ve çok-ufuklu öngörü motoru bağlanıyor...'}
+      </p>
+    );
+  }
+
+  const activeSeries = tf === 'm1' ? data.candles.m1 : data.candles.m5;
+  const horizons = [data.horizons.h5, data.horizons.h15, data.horizons.h60];
+  const { intraday, constituents, macro, orderbook } = data;
+
+  return (
+    <div className="radar xyz-screen">
+      {/* Üst Kompakt XYZ100 Şeridi */}
+      <div className="xyz-bar">
+        <div className="tk-cell">
+          <MarketLogo id="xyz100" ticker="XYZ100" size={18} />
+          <b style={{ fontSize: 13, color: 'var(--ticker)' }}>XYZ100 · NASDAQ 100</b>
+          <b style={{ fontSize: 14 }}>{fmtPx(data.px)}</b>
+          <span className={sgnCls(data.chg24)}>{fmtPct(data.chg24, 2)} (24s)</span>
+        </div>
+
+        <span className="sep">|</span>
+        <span>
+          VWAP <b>{fmtPx(intraday.vwap)}</b>{' '}
+          <small className={sgnCls(intraday.vsVwapBps, 2)}>({fmtBps(intraday.vsVwapBps)}bp)</small>
+        </span>
+        <span className="sep">·</span>
+        <span>
+          CME NQ1! <b>{fmtPx(macro.cmePx)}</b>{' '}
+          <small className={sgnCls(macro.cmeSpreadBps, 2)}>({fmtBps(macro.cmeSpreadBps)}bp)</small>
+        </span>
+        <span className="sep">·</span>
+        <span>
+          Fund <b>{fmtPct(data.fundApr, 1)}</b>
+        </span>
+        <span className="sep">·</span>
+        <span>
+          OI 15dk <b className={sgnCls(data.w[15]?.oi)}>{fmtPct(data.w[15]?.oi, 2)}</b>
+        </span>
+        <span className="sep">·</span>
+        <span>
+          CVD 15dk <b className={sgnCls(data.w[15]?.cvd)}>{fmtUsdS(data.w[15]?.cvd)}</b>
+        </span>
+
+        <span className="rd-spacer" />
+
+        <div className="xyz-dayrange" title={`Gün içi aralık: ${fmtPx(intraday.low)} – ${fmtPx(intraday.high)} (%${intraday.rangePosPct})`}>
+          <span className="dim">Gün: {fmtPx(intraday.low)}</span>
+          <span className="xyz-dr-track">
+            <span className="xyz-dr-dot" style={{ left: `${intraday.rangePosPct}%` }} />
+          </span>
+          <span className="dim">{fmtPx(intraday.high)}</span>
+        </div>
+
+        <span className={`status ${status === 'live' ? 'live' : 'polling'}`}>
+          {status === 'live' ? 'CANLI 1sn' : status.toUpperCase()}
+        </span>
+      </div>
+
+      {/* SATIR 1: 5 dk · 15 dk · 60 dk ÖNGÖRÜ KARTLARI */}
+      <div className="xyz-horizons">
+        {horizons.map((h) => (
+          <div key={h.horizonMin} className={`xyz-hcard ${h.tone}`}>
+            <div className="xyz-hcard-top">
+              <span className="xyz-htitle">⏱ {h.title}</span>
+              <span className={`rd-pill ${h.tone}`}>{h.verdict}</span>
+              <span className={`xyz-hscore ${sgnCls(h.score, 10)}`}>
+                {h.score > 0 ? `+${h.score}` : h.score} <small className="dim">· %{h.conf} güven</small>
+              </span>
+            </div>
+
+            <div className="xyz-hrange">
+              <span>
+                Beklenen Aralık: <b>{fmtPx(h.rangeLow)}</b> – <b>{fmtPx(h.rangeHigh)}</b>
+              </span>
+              <span className="dim">
+                Hedef <b style={{ color: 'var(--text)' }}>{fmtPx(h.targetPx)}</b> (±{h.halfRangePts} pt)
+              </span>
+            </div>
+
+            <div className="xyz-hdrivers">
+              {h.drivers.map((d) => (
+                <span key={d.name} className={`xyz-dchip ${d.tone}`}>
+                  {d.name}: <b>{d.val > 0 ? `+${d.val}` : d.val}</b>
+                </span>
+              ))}
+            </div>
+
+            <p className="xyz-hsum">{h.summary}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* SATIR 2: 3 SÜTUNLU ANALİZ ALANI (1dk/5dk Mumlar | Bileşenler & Makro | Gün İçi Tez & Kritik Seviyeler) */}
+      <div className="xyz-main">
+        {/* SOL SÜTUN: Canlı 1dk / 5dk Mum Grafiği + Mum Anatomisi & Formasyonlar */}
+        <section className="xyz-col xyz-candle-col">
+          <div className="xyz-col-head">
+            <span>CANLI MUM ANALİZİ (1DK & 5DK)</span>
+            <div className="rd-fbtns" role="group" aria-label="Mum zaman dilimi">
+              <button type="button" className={`rd-fbtn ${tf === 'm1' ? 'active' : ''}`} onClick={() => setTf('m1')}>
+                1dk Mumlar ({data.candles.m1.score > 0 ? `+${data.candles.m1.score}` : data.candles.m1.score})
+              </button>
+              <button type="button" className={`rd-fbtn ${tf === 'm5' ? 'active' : ''}`} onClick={() => setTf('m5')}>
+                5dk Mumlar ({data.candles.m5.score > 0 ? `+${data.candles.m5.score}` : data.candles.m5.score})
+              </button>
+              <button type="button" className={`rd-fbtn ${showWalls ? 'active' : ''}`} onClick={() => setShowWalls((v) => !v)}>
+                Duvarlar
+              </button>
+            </div>
+          </div>
+
+          <CandleChart
+            series={activeSeries}
+            vwap={intraday.vwap}
+            currentPx={data.px}
+            nearSup={orderbook?.support?.nearWall || orderbook?.support?.topWall}
+            nearRes={orderbook?.resistance?.nearWall || orderbook?.resistance?.topWall}
+            showWalls={showWalls}
+          />
+
+          {/* 1dk ve 5dk Teknik & Formasyon Karşılaştırması */}
+          <div className="xyz-cmeta-grid">
+            {[
+              ['1DK MUM DETAYI', data.candles.m1],
+              ['5DK MUM DETAYI', data.candles.m5],
+            ].map(([lbl, s]) => (
+              <div key={lbl} className="xyz-cmeta-card">
+                <div className="xyz-cmeta-h">
+                  <b>{lbl}</b>
+                  <span className={`rd-pill ${s.trendTone}`}>{s.trend}</span>
+                </div>
+                <div className="xyz-cmeta-stats">
+                  <span>
+                    RSI14 <b className={s.rsi14 >= 70 ? 'down' : s.rsi14 <= 30 ? 'up' : ''}>{s.rsi14 ?? '—'}</b>
+                  </span>
+                  <span>
+                    ATR <b>{s.atr ?? '—'} pt</b> <small className="dim">({s.atrBps ?? '—'}bp)</small>
+                  </span>
+                  <span>
+                    Hacim <b className={s.volRatio >= 1.6 ? 'up' : ''}>{s.volRatio ? `${s.volRatio}×` : '—'}</b>
+                  </span>
+                </div>
+                {s.lastBar ? (
+                  <div className="xyz-cmeta-wick dim">
+                    Son mum: Gövde <b>%{s.lastBar.bodyPct}</b> · Üst fitil <b>%{s.lastBar.upperWickPct}</b> · Alt fitil{' '}
+                    <b>%{s.lastBar.lowerWickPct}</b>
+                  </div>
+                ) : null}
+                <div className="evo-flags">
+                  {s.patterns.length ? (
+                    s.patterns.map((p) => (
+                      <span key={p.label} className={`rd-pill ${p.tone}`}>
+                        {p.label}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="dim" style={{ fontSize: 10 }}>
+                      Belirgin ekstrem formasyon yok · normal akış
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* ORTA SÜTUN: Nasdaq-100 Bileşen Liderleri (Mag-7 + Yarı İletkenler) & Makro */}
+        <section className="xyz-col xyz-const-col">
+          <div className="xyz-col-head">
+            <span>NASDAQ-100 BİLEŞEN LİDERLERİ (MAG-7 & SEMIS)</span>
+            <span className={sgnCls(constituents.lead15Bps, 3)}>
+              15dk: {constituents.up15}↑ / {constituents.down15}↓
+            </span>
+          </div>
+
+          <div className={`xyz-lead-banner ${constituents.leadTone}`}>
+            <div>
+              <b>{constituents.leadLabel}</b>
+              <div className="dim" style={{ fontSize: 10 }}>
+                Ağırlıklı 5dk <b className={sgnCls(constituents.wRet5)}>{fmtPct(constituents.wRet5, 2)}</b> · 15dk{' '}
+                <b className={sgnCls(constituents.wRet15)}>{fmtPct(constituents.wRet15, 2)}</b> · 60dk{' '}
+                <b className={sgnCls(constituents.wRet60)}>{fmtPct(constituents.wRet60, 2)}</b> · Top CVD{' '}
+                <b className={sgnCls(constituents.totalCvd15)}>{fmtUsdS(constituents.totalCvd15)}</b>
+              </div>
+            </div>
+          </div>
+
+          <div className="xyz-const-scroll">
+            <table className="ob-lad-table xyz-ctable">
+              <thead>
+                <tr>
+                  <th style={{ textAlign: 'left' }}>Hisse</th>
+                  <th>Ağırlık</th>
+                  <th>Fiyat</th>
+                  <th>5dk</th>
+                  <th>15dk</th>
+                  <th>CVD 15dk</th>
+                  <th>Bias</th>
+                </tr>
+              </thead>
+              <tbody>
+                {constituents.items.map((c) => (
+                  <tr key={c.id}>
+                    <td style={{ textAlign: 'left' }}>
+                      <span className="tk-cell">
+                        <MarketLogo id={c.id} ticker={c.ticker} coin={c.coin} size={14} />
+                        <b className="rd-tk">{c.ticker}</b>
+                      </span>
+                    </td>
+                    <td className="num dim">%{c.weight}</td>
+                    <td className="num">{fmtPx(c.px)}</td>
+                    <td className={`num ${sgnCls(c.ret5)}`}>{fmtPct(c.ret5, 2)}</td>
+                    <td className={`num ${sgnCls(c.ret15)}`}>{fmtPct(c.ret15, 2)}</td>
+                    <td className={`num ${sgnCls(c.cvd15)}`}>{fmtUsdS(c.cvd15)}</td>
+                    <td className={`num ${sgnCls(c.bias15, 10)}`}>{fin(c.bias15) ? (c.bias15 > 0 ? `+${c.bias15}` : c.bias15) : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Makro Rüzgarlar Şeridi */}
+          <div className="xyz-macro-box">
+            <div className="evo-card-t">
+              <span>MAKRO RÜZGARLAR (NASDAQ ETKİSİ)</span>
+              <span className={`rd-pill ${macro.macroScore >= 15 ? 'up' : macro.macroScore <= -15 ? 'down' : 'flat'}`}>
+                Makro Skor {macro.macroScore > 0 ? `+${macro.macroScore}` : macro.macroScore}
+              </span>
+            </div>
+            <div className="xyz-macro-grid">
+              <span>
+                SP500 <b>{fmtPx(macro.sp500?.px)}</b>{' '}
+                <small className={sgnCls(macro.sp500?.ret15)}>{fmtPct(macro.sp500?.ret15, 2)}</small>
+              </span>
+              <span>
+                DXY <b>{fmtPx(macro.dxy?.px)}</b>{' '}
+                <small className={sgnCls(macro.dxy?.chg1d != null ? -macro.dxy.chg1d : null)}>{fmtPct(macro.dxy?.chg1d, 2)}</small>
+              </span>
+              <span>
+                GOLD <b>{fmtPx(macro.gold?.px)}</b>{' '}
+                <small className={sgnCls(macro.gold?.ret15)}>{fmtPct(macro.gold?.ret15, 2)}</small>
+              </span>
+              <span>
+                BTC <b>{fmtPx(macro.btc?.px)}</b>{' '}
+                <small className={sgnCls(macro.btc?.ret15)}>{fmtPct(macro.btc?.ret15, 2)}</small>
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* SAĞ SÜTUN: Gün İçi Tez · Kritik Seviyeler · Defter & İptal Koşulu */}
+        <aside className="xyz-col xyz-thesis-col">
+          <div className="evo-card evo-verdict-card">
+            <div className="evo-card-t">
+              <span>BUGÜNKÜ VERİLER IŞIĞINDA ÖZET TEZ</span>
+              <span className={`rd-pill ${data.verdict?.tone || 'flat'}`}>{data.verdict?.label}</span>
+            </div>
+            <p className="evo-reason">{intraday.thesis}</p>
+            <div className="xyz-inval">
+              <b className="rd-warn">⚠ İptal / Ters Senaryo:</b> <span>{intraday.invalidation}</span>
+            </div>
+          </div>
+
+          {/* Kritik Seviyeler Merdiveni */}
+          <div className="evo-card xyz-levels-card">
+            <div className="evo-card-t">
+              <span>KRİTİK FİYAT SEVİYELERİ (DUVAR + VWAP + GÜN)</span>
+              <span className="dim">Uzaklık</span>
+            </div>
+            <div className="xyz-levels">
+              {intraday.levels.map((l, idx) => (
+                <div key={`${l.label}-${idx}`} className={`xyz-lvl ${l.current ? 'current' : ''}`}>
+                  <span className={l.tone === 'accent' ? 'rd-warn' : l.tone?.startsWith('up') ? 'up' : l.tone?.startsWith('down') ? 'down' : 'rd-warn'}>
+                    {l.label}
+                  </span>
+                  <b>{fmtPx(l.px)}</b>
+                  <span className={`num ${l.current ? 'dim' : sgnCls(l.bps, 0.5)}`}>
+                    {l.current ? 'ANLIK' : `${fmtBps(l.bps)}bp`}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* XYZ100 Emir Defteri & Pozisyon Özet Kartı */}
+          {orderbook ? (
+            <div className="evo-card">
+              <div className="evo-card-t">
+                <span>XYZ100 DEFTER & KALABALIK ÖZETİ</span>
+                <span className={sgnCls(orderbook.bookScore, 10)}>
+                  Skor {orderbook.bookScore > 0 ? `+${orderbook.bookScore}` : orderbook.bookScore}
+                </span>
+              </div>
+              <div className="xyz-ob-mini">
+                {orderbook.bands.map((b) => {
+                  const tot = b.bidUsd + b.askUsd;
+                  const bp = tot > 0 ? Math.round((b.bidUsd / tot) * 100) : 50;
+                  return (
+                    <div key={b.id} className="ob-band">
+                      <div className="ob-band-h">
+                        <span>{b.label}</span>
+                        <b className={sgnCls(b.imb, 8)}>{b.imb > 0 ? `+${b.imb}%` : `${b.imb}%`}</b>
+                      </div>
+                      <div className="ob-mini-tug">
+                        <div className="ob-tug-b" style={{ width: `${bp}%` }} />
+                        <div className="ob-tug-a" style={{ width: `${100 - bp}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="ob-fstats">
+                <span>
+                  Destek <b className={orderbook.support.fragilityTone}>{orderbook.support.fragility} ({orderbook.support.strength})</b>
+                </span>
+                <span>
+                  Direnç <b className={orderbook.resistance.fragilityTone}>{orderbook.resistance.fragility} ({orderbook.resistance.strength})</b>
+                </span>
+                <span>
+                  Crowding <b className={sgnCls(data.crowd, 30)}>{fin(data.crowd) ? (data.crowd > 0 ? `+${data.crowd}` : data.crowd) : '—'}</b>
+                </span>
+              </div>
+            </div>
+          ) : null}
+        </aside>
+      </div>
+    </div>
+  );
+}

@@ -155,6 +155,8 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       imbAt: 0,
       samples: [],
       candles: [],
+      ohlc1m: [],
+      ohlc5mDay: [],
       fund24: null,
       sig: null,
       reg15: { code: null, n: 0, announced: null },
@@ -230,10 +232,28 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     }
   }
 
+  // ── canlı 1dk OHLCV mumu güncelleme (XYZ100 için) ──
+  function updateLiveOhlc(m, px, volUsd, ts) {
+    if (m.spec.id !== 'xyz100' || !fin(px) || px <= 0) return;
+    const minT = Math.floor(ts / 60_000) * 60_000;
+    const arr = m.ohlc1m;
+    const last = arr[arr.length - 1];
+    if (!last || minT > last.t) {
+      arr.push({ t: minT, o: last ? last.c : px, h: Math.max(last ? last.c : px, px), l: Math.min(last ? last.c : px, px), c: px, v: volUsd || 0 });
+      if (arr.length > 420) arr.shift();
+    } else if (minT === last.t) {
+      if (px > last.h) last.h = px;
+      if (px < last.l) last.l = px;
+      last.c = px;
+      if (volUsd > 0) last.v += volUsd;
+    }
+  }
+
   // ── veri uygulama ──
   function applyCtx(m, ctx) {
     const mark = num(ctx.markPx);
     if (mark == null) return;
+    const now = Date.now();
     m.ctx = {
       mark,
       oracle: num(ctx.oraclePx),
@@ -246,7 +266,8 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       vol24: num(ctx.dayNtlVlm),
       prevDay: num(ctx.prevDayPx),
     };
-    m.ctxAt = Date.now();
+    m.ctxAt = now;
+    updateLiveOhlc(m, mark, 0, now);
   }
 
   function applyTrades(m, list) {
@@ -265,6 +286,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       const sz = num(tr.sz);
       if (px == null || sz == null) continue;
       const usd = px * sz;
+      updateLiveOhlc(m, px, usd, time);
       const key = Math.floor(time / 60_000) * 60_000;
       const b = m.minute.get(key) || { b: 0, s: 0, n: 0 };
       b.n = (b.n || 0) + 1;
@@ -549,11 +571,63 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         if (Array.isArray(rows)) {
           // kapanış zamanı = açılış + 60 sn
           m.candles = rows.map((r) => ({ t: Number(r.t) + 60_000, c: num(r.c) })).filter((r) => fin(r.c));
+          if (m.spec.id === 'xyz100') {
+            const parsed = rows
+              .map((r) => {
+                const o = num(r.o);
+                const h = num(r.h);
+                const l = num(r.l);
+                const c = num(r.c);
+                const v = (num(r.v) || 0) * (c || 0);
+                return { t: Number(r.t), o, h, l, c, v: Math.round(v) };
+              })
+              .filter((b) => fin(b.o) && fin(b.h) && fin(b.l) && fin(b.c))
+              .sort((a, b) => a.t - b.t);
+            // Canlı eklenmiş en güncel 1dk mumu koruyarak birleştir
+            const map = new Map(parsed.map((b) => [b.t, b]));
+            for (const live of m.ohlc1m) {
+              const prev = map.get(live.t);
+              if (prev) {
+                prev.h = Math.max(prev.h, live.h);
+                prev.l = Math.min(prev.l, live.l);
+                prev.c = live.c;
+                prev.v = Math.max(prev.v, live.v);
+              } else {
+                map.set(live.t, live);
+              }
+            }
+            m.ohlc1m = [...map.values()].sort((a, b) => a.t - b.t).slice(-420);
+          }
         }
       } catch (err) {
         log.error(`[radar] mum ${m.spec.coin}:`, err.message);
       }
       await sleep(120);
+    }
+    // XYZ100 için 24 saatlik 5dk mumlar (gün içi High/Low/VWAP/açılış bağlamı için)
+    const xyz = byId.get('xyz100');
+    if (xyz) {
+      try {
+        const rows5 = await hlInfo({
+          type: 'candleSnapshot',
+          req: { coin: xyz.spec.coin, interval: '5m', startTime: end - 24 * 3600_000, endTime: end },
+        });
+        if (Array.isArray(rows5)) {
+          xyz.ohlc5mDay = rows5
+            .map((r) => {
+              const o = num(r.o);
+              const h = num(r.h);
+              const l = num(r.l);
+              const c = num(r.c);
+              const v = (num(r.v) || 0) * (c || 0);
+              return { t: Number(r.t), o, h, l, c, v: Math.round(v) };
+            })
+            .filter((b) => fin(b.o) && fin(b.h) && fin(b.l) && fin(b.c))
+            .sort((a, b) => a.t - b.t);
+        }
+      } catch (err) {
+        log.error('[radar] xyz100 5m mum:', err.message);
+      }
     }
     seedFromSnapshots();
   }
@@ -2006,6 +2080,642 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     return payload;
   }
 
+  // ── XYZ100 (Nasdaq 100) Özel Çok-Ufuklu Öngörü & 1dk/5dk Mum Motoru ──
+  const fmtPx = (x) => (fin(x) ? x.toLocaleString('en-US', { maximumFractionDigits: x >= 1000 ? 1 : 2 }) : '—');
+  const fmtCompact = (x) => (fin(x) ? usd(Math.abs(x)).slice(1) : '—');
+  const NDX_WEIGHTS = [
+    { id: 'nvda', w: 14 },
+    { id: 'aapl', w: 13 },
+    { id: 'msft', w: 12 },
+    { id: 'amzn', w: 9 },
+    { id: 'googl', w: 8 },
+    { id: 'meta', w: 6 },
+    { id: 'tsla', w: 6 },
+    { id: 'amd', w: 4 },
+    { id: 'nflx', w: 3 },
+    { id: 'asml', w: 3 },
+    { id: 'pltr', w: 3 },
+    { id: 'mu', w: 2.5 },
+    { id: 'qcom', w: 2.5 },
+    { id: 'intc', w: 2 },
+  ];
+
+  function aggregate5m(bars1m, base5m) {
+    const map = new Map();
+    for (const b of base5m || []) map.set(b.t, { ...b });
+    for (const b of bars1m || []) {
+      const k = Math.floor(b.t / 300_000) * 300_000;
+      const cur = map.get(k);
+      if (!cur) {
+        map.set(k, { t: k, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v || 0 });
+      } else {
+        if (b.h > cur.h) cur.h = b.h;
+        if (b.l < cur.l) cur.l = b.l;
+        cur.c = b.c;
+        cur.v = Math.max(cur.v, (cur.v || 0) + (b.v || 0) * 0.25);
+      }
+    }
+    return [...map.values()].sort((a, b) => a.t - b.t);
+  }
+
+  function calcEma(vals, period) {
+    if (!vals.length) return [];
+    const k = 2 / (period + 1);
+    const out = [vals[0]];
+    for (let i = 1; i < vals.length; i += 1) {
+      out.push(vals[i] * k + out[i - 1] * (1 - k));
+    }
+    return out;
+  }
+
+  function calcRsi(closes, period = 14) {
+    if (closes.length < period + 1) return null;
+    let gains = 0;
+    let losses = 0;
+    for (let i = 1; i <= period; i += 1) {
+      const d = closes[i] - closes[i - 1];
+      if (d > 0) gains += d;
+      else losses -= d;
+    }
+    let avgG = gains / period;
+    let avgL = losses / period;
+    for (let i = period + 1; i < closes.length; i += 1) {
+      const d = closes[i] - closes[i - 1];
+      avgG = (avgG * (period - 1) + Math.max(0, d)) / period;
+      avgL = (avgL * (period - 1) + Math.max(0, -d)) / period;
+    }
+    if (avgL === 0) return 100;
+    const rs = avgG / avgL;
+    return round(100 - 100 / (1 + rs), 1);
+  }
+
+  function calcAtr(bars, period = 14) {
+    if (bars.length < 2) return null;
+    const trs = [];
+    for (let i = 1; i < bars.length; i += 1) {
+      const b = bars[i];
+      const pc = bars[i - 1].c;
+      trs.push(Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc)));
+    }
+    const slice = trs.slice(-period);
+    if (!slice.length) return null;
+    return slice.reduce((a, b) => a + b, 0) / slice.length;
+  }
+
+  function analyzeCandleSeries(bars, vwapRef) {
+    if (!bars || bars.length < 5) {
+      return {
+        bars: [],
+        ema9: null,
+        ema21: null,
+        rsi14: null,
+        atr: null,
+        atrBps: null,
+        volRatio: null,
+        trend: 'VERİ BİRİKİYOR',
+        trendTone: 'flat',
+        score: 0,
+        patterns: [],
+        lastBar: null,
+        summary: 'Mum geçmişi yükleniyor.',
+      };
+    }
+    const closes = bars.map((b) => b.c);
+    const e9Arr = calcEma(closes, 9);
+    const e21Arr = calcEma(closes, 21);
+    const ema9 = round(e9Arr[e9Arr.length - 1], 2);
+    const ema21 = round(e21Arr[e21Arr.length - 1], 2);
+    const rsi14 = calcRsi(closes, 14);
+    const atr = calcAtr(bars, 14);
+    const last = bars[bars.length - 1];
+    const prev = bars[bars.length - 2];
+    const atrBps = atr != null && last.c > 0 ? round((atr / last.c) * 1e4, 2) : null;
+
+    // Hacim oranı (son tamamlanan + aktif mum vs son 20 ortalama)
+    const volSlice = bars.slice(-22, -2).map((b) => b.v || 0).filter((v) => v > 0);
+    const avgVol = volSlice.length ? volSlice.reduce((a, b) => a + b, 0) / volSlice.length : 0;
+    const recentVol = Math.max(prev.v || 0, last.v || 0);
+    const volRatio = avgVol > 0 ? round(recentVol / avgVol, 2) : null;
+
+    // Son tamamlanan mum anatomisi (fitil/gövde analizi)
+    const refBar = prev || last;
+    const range = Math.max(0.01, refBar.h - refBar.l);
+    const body = Math.abs(refBar.c - refBar.o);
+    const upperWick = refBar.h - Math.max(refBar.o, refBar.c);
+    const lowerWick = Math.min(refBar.o, refBar.c) - refBar.l;
+    const dir = refBar.c >= refBar.o ? 1 : -1;
+    const bodyPct = Math.round((body / range) * 100);
+    const upperWickPct = Math.round((upperWick / range) * 100);
+    const lowerWickPct = Math.round((lowerWick / range) * 100);
+
+    // Formasyon ve mikro-yapı tespiti
+    const patterns = [];
+    let patScore = 0;
+
+    // Ardışık mum serisi
+    let streak = 0;
+    const lastDir = last.c >= last.o ? 1 : -1;
+    for (let i = bars.length - 1; i >= Math.max(0, bars.length - 6); i -= 1) {
+      const d = bars[i].c >= bars[i].o ? 1 : -1;
+      if (d === lastDir) streak += 1;
+      else break;
+    }
+    if (streak >= 3) {
+      patterns.push({
+        label: lastDir > 0 ? `${streak} Ardışık Yeşil Mum` : `${streak} Ardışık Kırmızı Mum`,
+        tone: lastDir > 0 ? 'up' : 'down',
+      });
+      patScore += lastDir * Math.min(25, streak * 7);
+    }
+
+    if (upperWickPct >= 52 && upperWick > body * 1.4) {
+      patterns.push({ label: 'Üst Fitil Reddi (Satış Baskısı)', tone: 'down2' });
+      patScore -= 22;
+    }
+    if (lowerWickPct >= 52 && lowerWick > body * 1.4) {
+      patterns.push({ label: 'Alt Fitil Emilimi (Alıcı Tepkisi)', tone: 'up2' });
+      patScore += 22;
+    }
+    if (bodyPct >= 70 && atr && range >= atr * 1.15) {
+      patterns.push({ label: dir > 0 ? 'Güçlü Alıcı Gövdesi' : 'Güçlü Satıcı Gövdesi', tone: dir > 0 ? 'up' : 'down' });
+      patScore += dir * 24;
+    }
+
+    // Dar bant sıkışma (son 3 mum aralığı ATR'nin %65'inden küçük)
+    const last3AvgR = bars.slice(-4, -1).reduce((s, b) => s + (b.h - b.l), 0) / 3;
+    if (atr && atr > 0 && last3AvgR < atr * 0.65) {
+      patterns.push({ label: 'Dar Bant Sıkışma (Kırılım Yakın)', tone: 'warn' });
+    }
+    if (volRatio != null && volRatio >= 1.8) {
+      patterns.push({ label: `Hacim Patlaması (${volRatio}×)`, tone: lastDir > 0 ? 'up' : 'down' });
+      patScore += lastDir * 12;
+    }
+    if (rsi14 != null && rsi14 >= 72) {
+      patterns.push({ label: `RSI Aşırı Alım (${rsi14})`, tone: 'warn' });
+      patScore -= 10;
+    } else if (rsi14 != null && rsi14 <= 28) {
+      patterns.push({ label: `RSI Aşırı Satım (${rsi14})`, tone: 'up2' });
+      patScore += 10;
+    }
+
+    // Trend & toplam mum skoru (−100..+100)
+    const emaDiffBps = ema9 && ema21 ? ((ema9 - ema21) / ema21) * 1e4 : 0;
+    const vsEma9Bps = ema9 ? ((last.c - ema9) / ema9) * 1e4 : 0;
+    const vsVwapBps = vwapRef ? ((last.c - vwapRef) / vwapRef) * 1e4 : 0;
+    const emaScore = clamp(tanh(emaDiffBps / 5) * 40 + tanh(vsEma9Bps / 5) * 25, -60, 60);
+    const vwapScore = clamp(tanh(vsVwapBps / 10) * 20, -20, 20);
+    const score = Math.round(clamp(emaScore + vwapScore + patScore * 0.65, -100, 100));
+
+    let trend = 'YATAY / SIKIŞMA';
+    let trendTone = 'flat';
+    if (ema9 > ema21 && last.c >= ema9) {
+      trend = 'EMA9 > EMA21 · YUKARI';
+      trendTone = 'up';
+    } else if (ema9 < ema21 && last.c <= ema9) {
+      trend = 'EMA9 < EMA21 · AŞAĞI';
+      trendTone = 'down';
+    } else if (ema9 > ema21) {
+      trend = 'YUKARI TRENDDE GERİ ÇEKİLME';
+      trendTone = 'up3';
+    } else if (ema9 < ema21) {
+      trend = 'AŞAĞI TRENDDE TEPKİ';
+      trendTone = 'down3';
+    }
+
+    const summary =
+      patterns.length > 0
+        ? `${trend} · ${patterns
+            .slice(0, 2)
+            .map((p) => p.label)
+            .join(' · ')}`
+        : `${trend} · RSI ${rsi14 ?? '—'}, ATR ${atr != null ? atr.toFixed(1) : '—'} pt`;
+
+    // Grafik için son 54 mum + EMA9/EMA21 çizgileri
+    const sliceN = 54;
+    const startIdx = Math.max(0, bars.length - sliceN);
+    const chartBars = [];
+    for (let i = startIdx; i < bars.length; i += 1) {
+      chartBars.push({
+        t: bars[i].t,
+        o: round(bars[i].o, 2),
+        h: round(bars[i].h, 2),
+        l: round(bars[i].l, 2),
+        c: round(bars[i].c, 2),
+        v: Math.round(bars[i].v || 0),
+        e9: round(e9Arr[i], 2),
+        e21: round(e21Arr[i], 2),
+      });
+    }
+
+    return {
+      bars: chartBars,
+      ema9,
+      ema21,
+      rsi14,
+      atr: atr != null ? round(atr, 2) : null,
+      atrBps,
+      volRatio,
+      trend,
+      trendTone,
+      score,
+      patterns: patterns.slice(0, 4),
+      lastBar: {
+        o: round(refBar.o, 2),
+        h: round(refBar.h, 2),
+        l: round(refBar.l, 2),
+        c: round(refBar.c, 2),
+        dir,
+        bodyPct,
+        upperWickPct,
+        lowerWickPct,
+      },
+      summary,
+    };
+  }
+
+  let xyzCache = { at: 0, payload: null };
+  function xyz100Snapshot() {
+    const now = Date.now();
+    if (xyzCache.payload && now - xyzCache.at < 900) return xyzCache.payload;
+    const xyz = byId.get('xyz100');
+    if (!xyz?.analysis) return null;
+
+    const a = xyz.analysis;
+    const px = xyz.ctx?.mark ?? a.px;
+    const spot = typeof getSpot === 'function' ? getSpot()?.markets || {} : {};
+    const ob = analyzeOrderbook(xyz, now);
+
+    // 1dk ve 5dk mum serileri + Gün içi VWAP / High / Low
+    const bars1m = xyz.ohlc1m || [];
+    const bars5mAll = aggregate5m(bars1m, xyz.ohlc5mDay);
+    const dayStart = now - 24 * 3600_000;
+    const dayBars = bars5mAll.filter((b) => b.t >= dayStart);
+    const refDayBars = dayBars.length >= 5 ? dayBars : bars1m;
+
+    let dayHigh = px;
+    let dayLow = px;
+    let dayOpen = xyz.ctx?.prevDay || (refDayBars[0]?.o ?? px);
+    let pvSum = 0;
+    let vSum = 0;
+    let eqSum = 0;
+    for (const b of refDayBars) {
+      if (b.h > dayHigh) dayHigh = b.h;
+      if (b.l < dayLow) dayLow = b.l;
+      const tp = (b.h + b.l + b.c) / 3;
+      eqSum += tp;
+      if (b.v > 0) {
+        pvSum += tp * b.v;
+        vSum += b.v;
+      }
+    }
+    const vwap = round(vSum > 0 ? pvSum / vSum : refDayBars.length ? eqSum / refDayBars.length : px, 2);
+    const vsVwapBps = vwap > 0 ? round(((px - vwap) / vwap) * 1e4, 1) : 0;
+    const daySpan = Math.max(0.01, dayHigh - dayLow);
+    const rangePosPct = Math.round(clamp(((px - dayLow) / daySpan) * 100, 0, 100));
+
+    const c1m = analyzeCandleSeries(bars1m, vwap);
+    const c5m = analyzeCandleSeries(bars5mAll, vwap);
+
+    // Ağırlıklı Nasdaq-100 Bileşenleri (Mag-7 + Yarı İletkenler)
+    const constituents = [];
+    let wSum5 = 0;
+    let wRet5Sum = 0;
+    let wSum15 = 0;
+    let wRet15Sum = 0;
+    let wSum60 = 0;
+    let wRet60Sum = 0;
+    let wBiasSum = 0;
+    let wBiasW = 0;
+    let up5 = 0;
+    let down5 = 0;
+    let up15 = 0;
+    let down15 = 0;
+    let up60 = 0;
+    let down60 = 0;
+    let totalCvd15 = 0;
+
+    for (const item of NDX_WEIGHTS) {
+      const cm = byId.get(item.id);
+      const ca = cm?.analysis;
+      if (!ca) continue;
+      const r5 = ca.w[5]?.ret;
+      const r15 = ca.w[15]?.ret;
+      const r60 = ca.w[60]?.ret;
+      const b15 = ca.bias?.[15]?.score;
+      const cvd15 = ca.w[15]?.cvd || 0;
+      totalCvd15 += cvd15;
+      if (fin(r5)) {
+        wRet5Sum += r5 * item.w;
+        wSum5 += item.w;
+        if (r5 > 0.0001) up5 += 1;
+        else if (r5 < -0.0001) down5 += 1;
+      }
+      if (fin(r15)) {
+        wRet15Sum += r15 * item.w;
+        wSum15 += item.w;
+        if (r15 > 0.0001) up15 += 1;
+        else if (r15 < -0.0001) down15 += 1;
+      }
+      if (fin(r60)) {
+        wRet60Sum += r60 * item.w;
+        wSum60 += item.w;
+        if (r60 > 0.0001) up60 += 1;
+        else if (r60 < -0.0001) down60 += 1;
+      }
+      if (fin(b15)) {
+        wBiasSum += b15 * item.w;
+        wBiasW += item.w;
+      }
+      constituents.push({
+        id: ca.id,
+        ticker: ca.ticker,
+        coin: ca.coin,
+        name: ca.name,
+        weight: item.w,
+        px: cm.ctx?.mark ?? ca.px,
+        ret5: r5,
+        ret15: r15,
+        ret60: r60,
+        cvd15,
+        bias15: b15,
+        regime15: ca.regime[15]?.label,
+        verdict: ca.verdict,
+      });
+    }
+
+    const wRet5 = wSum5 > 0 ? wRet5Sum / wSum5 : null;
+    const wRet15 = wSum15 > 0 ? wRet15Sum / wSum15 : null;
+    const wRet60 = wSum60 > 0 ? wRet60Sum / wSum60 : null;
+    const wBias15 = wBiasW > 0 ? Math.round(wBiasSum / wBiasW) : 0;
+    const lead5Bps = fin(wRet5) && fin(a.w[5]?.ret) ? round((wRet5 - a.w[5].ret) * 1e4, 1) : null;
+    const lead15Bps = fin(wRet15) && fin(a.w[15]?.ret) ? round((wRet15 - a.w[15].ret) * 1e4, 1) : null;
+
+    let leadLabel = 'Bileşenler & Endeks Uyumlu';
+    let leadTone = 'flat';
+    if (lead15Bps != null && lead15Bps >= 5) {
+      leadLabel = `Lider Hisseler Önde (+${lead15Bps}bp) → Endekse Yukarı Çekim`;
+      leadTone = 'up';
+    } else if (lead15Bps != null && lead15Bps <= -5) {
+      leadLabel = `Lider Hisseler Zayıf (${lead15Bps}bp) → Endekse Satış Baskısı`;
+      leadTone = 'down';
+    }
+
+    // Makro & Çapraz Etkenler
+    const nq = spot['spot-nq1'];
+    const dxy = spot['spot-dxy'];
+    const sp = byId.get('sp500')?.analysis;
+    const gold = byId.get('gold')?.analysis;
+    const btc = byId.get('btc')?.analysis;
+    const cmeSpreadBps = fin(nq?.price) && nq.price > 0 ? round(((px - nq.price) / nq.price) * 1e4, 1) : null;
+    const cmeSpreadUsd = fin(nq?.price) ? round(px - nq.price, 2) : null;
+    const dxyChg1d = fin(dxy?.price) && fin(dxy?.prevClose) && dxy.prevClose > 0 ? dxy.price / dxy.prevClose - 1 : null;
+
+    // Makro rüzgar skoru (−100 Nasdaq karşıtı … +100 Nasdaq destekli)
+    const macroParts = [];
+    if (fin(sp?.bias?.[15]?.score)) macroParts.push(sp.bias[15].score * 0.55);
+    if (fin(dxyChg1d)) macroParts.push(clamp(-tanh(dxyChg1d / 0.004) * 55, -55, 55));
+    if (fin(btc?.bias?.[15]?.score)) macroParts.push(btc.bias[15].score * 0.25);
+    const macroScore = macroParts.length ? Math.round(clamp(macroParts.reduce((s, v) => s + v, 0) / Math.max(1, macroParts.length * 0.65), -100, 100)) : 0;
+
+    // ── 3 ZAMAN UFKU ÖNGÖRÜSÜ: 5dk · 15dk · 60dk ──
+    const bookNear = ob ? clamp(ob.bands[0].imb * 0.75 + (ob.microBps || 0) * 6, -100, 100) : 0;
+    const bookMid = ob ? clamp(ob.bands[1].imb * 0.7 + ob.bookScore * 0.3, -100, 100) : 0;
+    const bookFar = ob ? clamp(ob.bands[2].imb * 0.7 + ob.bookScore * 0.3, -100, 100) : 0;
+    const flow5 = a.w[5]?.flowEff != null ? clamp(a.w[5].flowEff * 250, -100, 100) : 0;
+    const constScore5 = clamp((wRet5 != null ? tanh((wRet5 * 1e4) / 12) * 70 : 0) + (lead5Bps != null ? tanh(lead5Bps / 8) * 35 : 0), -100, 100);
+    const constScore15 = clamp(wBias15 * 0.65 + (lead15Bps != null ? tanh(lead15Bps / 10) * 40 : 0), -100, 100);
+    const primDrag = cmeSpreadBps != null ? clamp(-tanh(cmeSpreadBps / 22) * 38, -38, 38) : 0;
+    const crowdRev = fin(a.crowd) ? clamp(-a.crowd * 0.55, -55, 55) : 0;
+    const vwapBias = clamp(tanh(vsVwapBps / 18) * 50, -50, 50);
+
+    function buildHorizon(min, title, comps, atrStep, extraNote) {
+      let sw = 0;
+      let swv = 0;
+      let swa = 0;
+      const drivers = [];
+      for (const [name, wt, val] of comps) {
+        if (!fin(val)) continue;
+        sw += wt;
+        swv += wt * val;
+        swa += wt * Math.abs(val);
+        drivers.push({
+          name,
+          val: Math.round(val),
+          tone: val >= 14 ? 'up' : val <= -14 ? 'down' : 'flat',
+        });
+      }
+      const score = sw > 0 ? Math.round(clamp(swv / sw, -100, 100)) : 0;
+      const agree = swa > 0 ? Math.abs(swv) / swa : 0;
+      const conf = Math.round(clamp(28 + agree * 64, 25, 94));
+
+      let verdict = 'YATAY / SIKIŞMA BEKLENİYOR';
+      let tone = 'flat';
+      if (score >= 34) {
+        verdict = 'YUKARI DEVAM / ALICI BASKILI ↑';
+        tone = 'up';
+      } else if (score >= 14) {
+        verdict = 'HAFİF YUKARI EĞİLİM ↗';
+        tone = 'up3';
+      } else if (score <= -34) {
+        verdict = 'AŞAĞI BASKI / SATICI AĞIRLIKLI ↓';
+        tone = 'down';
+      } else if (score <= -14) {
+        verdict = 'HAFİF AŞAĞI EĞİLİM ↘';
+        tone = 'down3';
+      }
+
+      const halfRange = Math.max(px * 0.0004, atrStep);
+      const tiltPts = (score / 100) * halfRange * 0.55;
+      const targetPx = round(px + tiltPts, 1);
+      const rangeLow = round(px + tiltPts - halfRange, 1);
+      const rangeHigh = round(px + tiltPts + halfRange, 1);
+
+      return {
+        horizonMin: min,
+        title,
+        score,
+        conf,
+        verdict,
+        tone,
+        targetPx,
+        rangeLow,
+        rangeHigh,
+        halfRangePts: round(halfRange, 1),
+        drivers,
+        summary: extraNote(score, drivers),
+      };
+    }
+
+    const atr1 = c1m.atr || px * 0.0003;
+    const atr5 = c5m.atr || atr1 * 2.2;
+
+    const h5 = buildHorizon(
+      5,
+      '5 dk Sonra Beklenti',
+      [
+        ['1dk Mum Yapısı', 0.3, c1m.score],
+        ['Yakın Defter (0–10bp)', 0.25, bookNear],
+        ['5dk Taker Akışı', 0.25, flow5],
+        ['Mag-7 5dk Öncü', 0.2, constScore5],
+      ],
+      atr1 * 2.1,
+      (sc) => {
+        const wallHint =
+          sc > 10 && ob?.resistance?.nearWall
+            ? ` Yukarıda +${ob.resistance.nearWall.bps}bp (${fmtPx(ob.resistance.nearWall.px)}) satış duvarına dikkat.`
+            : sc < -10 && ob?.support?.nearWall
+            ? ` Aşağıda -${ob.support.nearWall.bps}bp (${fmtPx(ob.support.nearWall.px)}) alış duvarı ilk tampon.`
+            : '';
+        return `${c1m.summary}.${wallHint}`;
+      }
+    );
+
+    const h15 = buildHorizon(
+      15,
+      '15 dk Sonra Beklenti',
+      [
+        ['5dk Mum Trendi', 0.25, c5m.score],
+        ['15dk Pozisyon & CVD', 0.25, a.bias?.[15]?.score ?? 0],
+        ['Bileşen Liderliği', 0.25, constScore15],
+        ['Orta Defter & Prim', 0.25, bookMid * 0.6 + primDrag * 0.4],
+      ],
+      atr5 * 1.7,
+      (sc) => {
+        const cmeNote =
+          cmeSpreadBps != null && cmeSpreadBps >= 15
+            ? ` HL Perp CME'ye göre +${cmeSpreadBps}bp primli; ivme kesilirse makas kapanışı baskısı gelebilir.`
+            : cmeSpreadBps != null && cmeSpreadBps <= -15
+            ? ` HL Perp CME'ye göre ${cmeSpreadBps}bp iskontolu; spota doğru yukarı çekim potansiyeli var.`
+            : '';
+        return `15dk rejim ${a.regime[15]?.label}, bileşen genişliği ${up15}↑/${down15}↓.${cmeNote}${sc >= 14 ? ' Alıcı taraf üstün.' : sc <= -14 ? ' Satıcı taraf üstün.' : ' Net kırılım için hacim bekleniyor.'}`;
+      }
+    );
+
+    const h60 = buildHorizon(
+      60,
+      '60 dk Sonra Olası Senaryo',
+      [
+        ['Gün İçi VWAP & 60dk OI', 0.3, vwapBias * 0.5 + (a.bias?.[60]?.score ?? 0) * 0.5],
+        ['Funding / Prim & Crowding', 0.3, primDrag * 0.5 + crowdRev * 0.5],
+        ['Bileşen 60dk + Makro', 0.25, (wRet60 != null ? tanh((wRet60 * 1e4) / 25) * 60 : 0) + macroScore * 0.4],
+        ['Uzak Defter (30–80bp)', 0.15, bookFar],
+      ],
+      atr5 * 3.3,
+      (sc) => {
+        const vwapTxt = vsVwapBps >= 5 ? `VWAP üstü (+${vsVwapBps}bp)` : vsVwapBps <= -5 ? `VWAP altı (${vsVwapBps}bp)` : 'VWAP ekseninde';
+        const dxyTxt = dxyChg1d != null ? (dxyChg1d >= 0.002 ? 'DXY güçlü (endeks baskılı)' : dxyChg1d <= -0.002 ? 'DXY zayıf (endeks destekli)' : 'DXY yatay') : 'DXY nötr';
+        return `Gün içi ${vwapTxt}, aralık konumu %${rangePosPct}; ${dxyTxt}. ${sc >= 14 ? 'Ana eğilim yukarı devam yönünde.' : sc <= -14 ? 'Kâr realizasyonu / aşağı çözülme riski önde.' : 'Gün içi bantta çift yönlü salınım olası.'}`;
+      }
+    );
+
+    // Kritik Seviyeler Merdiveni
+    const rawLevels = [
+      { label: 'Gün Yüksek', px: round(dayHigh, 1), tone: 'down3' },
+      ob?.resistance?.topWall ? { label: `Ana Direnç Duvarı (${fmtCompact(ob.resistance.topWall.usd)})`, px: round(ob.resistance.topWall.px, 1), tone: 'down' } : null,
+      ob?.resistance?.nearWall ? { label: `Yakın Direnç (${fmtCompact(ob.resistance.nearWall.usd)})`, px: round(ob.resistance.nearWall.px, 1), tone: 'down2' } : null,
+      { label: '● ANLIK XYZ100', px: round(px, 1), tone: 'accent', current: true },
+      { label: 'Gün İçi VWAP', px: round(vwap, 1), tone: 'warn' },
+      ob?.support?.nearWall ? { label: `Yakın Destek (${fmtCompact(ob.support.nearWall.usd)})`, px: round(ob.support.nearWall.px, 1), tone: 'up2' } : null,
+      ob?.support?.topWall ? { label: `Ana Destek Duvarı (${fmtCompact(ob.support.topWall.usd)})`, px: round(ob.support.topWall.px, 1), tone: 'up' } : null,
+      { label: 'Gün Düşük', px: round(dayLow, 1), tone: 'up3' },
+    ]
+      .filter((x) => x && fin(x.px))
+      .sort((a1, b1) => b1.px - a1.px)
+      .map((l) => ({ ...l, bps: round(((l.px - px) / px) * 1e4, 1) }));
+
+    // Gün İçi Ana Tez & İptal Koşulu
+    const thesis = [
+      `XYZ100 gün içi %${rangePosPct} bandında (${fmtPx(dayLow)}–${fmtPx(dayHigh)}) ve VWAP'a göre ${vsVwapBps >= 0 ? '+' : ''}${vsVwapBps} bp konumda.`,
+      `${leadLabel} (15dk genişlik ${up15}↑/${down15}↓, bileşen CVD ${usd(totalCvd15)}).`,
+      ob ? `Defter skoru ${ob.bookScore > 0 ? '+' : ''}${ob.bookScore} (Destek ${ob.support.fragility} ${ob.support.strength}/100 · Direnç ${ob.resistance.fragility} ${ob.resistance.strength}/100).` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const invalidation =
+      h15.score >= 12
+        ? `Fiyat ${fmtPx(ob?.support?.nearWall?.px || vwap)} altına sarkıp 5dk kapanış yaparsa ve NVDA/Mag-7 CVD negatife dönerse yukarı senaryo bozulur.`
+        : h15.score <= -12
+        ? `Fiyat ${fmtPx(ob?.resistance?.nearWall?.px || vwap)} üstünde 5dk kapanış yapıp yakın satış duvarını yutarsa aşağı senaryo iptal olur.`
+        : `Üstte ${fmtPx(ob?.resistance?.nearWall?.px || c5m.ema9 || px)} veya altta ${fmtPx(ob?.support?.nearWall?.px || vwap)} kırılımı yönü netleştirecektir.`;
+
+    const payload = {
+      now,
+      ws: wsStatus,
+      px,
+      oracle: a.oracle,
+      chg24: a.chg24,
+      oiUsd: a.oiUsd,
+      vol24: a.vol24,
+      fundApr: a.fundApr,
+      nextFundApr: a.nextFundApr,
+      basisBps: a.basisBps,
+      basisZ: a.basisZ,
+      crowd: a.crowd,
+      risk: a.risk,
+      w: a.w,
+      regime: a.regime,
+      verdict: a.verdict,
+      intraday: {
+        open: round(dayOpen, 1),
+        high: round(dayHigh, 1),
+        low: round(dayLow, 1),
+        vwap,
+        vsVwapBps,
+        rangePosPct,
+        thesis,
+        invalidation,
+        levels: rawLevels,
+      },
+      candles: {
+        m1: c1m,
+        m5: c5m,
+      },
+      horizons: { h5, h15, h60 },
+      constituents: {
+        items: constituents,
+        wRet5,
+        wRet15,
+        wRet60,
+        wBias15,
+        lead5Bps,
+        lead15Bps,
+        leadLabel,
+        leadTone,
+        up5,
+        down5,
+        up15,
+        down15,
+        up60,
+        down60,
+        totalCvd15,
+      },
+      macro: {
+        cmePx: nq?.price ?? null,
+        cmeSpreadBps,
+        cmeSpreadUsd,
+        sp500: sp ? { px: sp.px, ret15: sp.w[15]?.ret, bias15: sp.bias?.[15]?.score } : null,
+        dxy: dxy ? { px: dxy.price, chg1d: dxyChg1d } : null,
+        gold: gold ? { px: gold.px, ret15: gold.w[15]?.ret, bias15: gold.bias?.[15]?.score } : null,
+        btc: btc ? { px: btc.px, ret15: btc.w[15]?.ret, bias15: btc.bias?.[15]?.score } : null,
+        macroScore,
+      },
+      orderbook: ob
+        ? {
+            bookScore: ob.bookScore,
+            spreadBps: ob.spreadBps,
+            microBps: ob.microBps,
+            bands: ob.bands,
+            support: ob.support,
+            resistance: ob.resistance,
+            verdict: ob.verdict,
+          }
+        : null,
+    };
+    xyzCache = { at: now, payload };
+    return payload;
+  }
+
   async function start() {
     load();
     connect();
@@ -2027,5 +2737,5 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     process.once('SIGINT', bye);
   }
 
-  return { start, snapshot, orderbookSnapshot };
+  return { start, snapshot, orderbookSnapshot, xyz100Snapshot };
 }
