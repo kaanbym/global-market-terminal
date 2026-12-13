@@ -572,10 +572,34 @@ function DepthChart({ bids, asks, mid, maxBps, support, resistance, stepLabel })
 export default function OrderbookView({ q = '' }) {
   const { data, status } = useOrderbook();
   const [selectedId, setSelectedId] = useState('xyz100');
-  const [stepId, setStepId] = useState('s5'); // 's5' (1) | 's5m2' (2) | 's5m5' (5) | 's4' (10) | 's3' (100) | 'merged'
-  const [unit, setUnit] = useState('usd'); // 'usd' | 'sz'
+  const [stepId, setStepId] = useState(() => {
+    try {
+      return window.localStorage.getItem('gmt_ob_step') || 's5';
+    } catch {
+      return 's5';
+    }
+  });
+  const [unit, setUnit] = useState(() => {
+    try {
+      return window.localStorage.getItem('gmt_ob_unit') || 'usd';
+    } catch {
+      return 'usd';
+    }
+  });
   const [showFusion, setShowFusion] = useState(true);
   const [nowClock, setNowClock] = useState(() => Date.now());
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gmt_ob_step', stepId);
+    } catch {}
+  }, [stepId]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gmt_ob_unit', unit);
+    } catch {}
+  }, [unit]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowClock(Date.now()), 500);
