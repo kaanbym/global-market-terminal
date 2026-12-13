@@ -115,14 +115,20 @@ function valueAt(arr, key, t, tol = LOOKUP_TOL_MS) {
 }
 
 async function hlInfo(body, timeout = 12_000) {
-  const res = await fetch(HL_INFO, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeout),
-  });
-  if (!res.ok) throw new Error(`HL ${body.type} HTTP ${res.status}`);
-  return res.json();
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const res = await fetch(HL_INFO, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (res.status === 429 && attempt < 3) {
+      await sleep(1500 * 2 ** attempt);
+      continue;
+    }
+    if (!res.ok) throw new Error(`HL ${body.type} HTTP ${res.status}`);
+    return res.json();
+  }
 }
 
 // HL faiz bileşeni (funding tabanı): ana dex 0.00125%/s, HIP-3 dex'leri gözlemlenen 0.000625%/s
@@ -598,11 +604,12 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
             }
             m.ohlc1m = [...map.values()].sort((a, b) => a.t - b.t).slice(-420);
           }
+          m.sig = null;
         }
       } catch (err) {
         log.error(`[radar] mum ${m.spec.coin}:`, err.message);
       }
-      await sleep(120);
+      await sleep(220);
     }
     // XYZ100 için 24 saatlik 5dk mumlar (gün içi High/Low/VWAP/açılış bağlamı için)
     const xyz = byId.get('xyz100');
@@ -644,7 +651,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       } catch (err) {
         log.error(`[radar] funding ${m.spec.coin}:`, err.message);
       }
-      await sleep(120);
+      await sleep(260);
     }
   }
 
@@ -2744,8 +2751,9 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     setInterval(persist, PERSIST_MS);
     warmCandles().then(() => {
       for (const m of byId.values()) m.sig = null;
+      tick();
+      refreshFunding();
     });
-    refreshFunding();
     setInterval(refreshFunding, 30 * 60_000);
     const bye = () => {
       persist();
