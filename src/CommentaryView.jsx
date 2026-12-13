@@ -123,14 +123,25 @@ export default function CommentaryView() {
   const [filter, setFilter] = useState('all'); // 'all' | 'periodic' | 'alert'
   const [soundOn, setSoundOn] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [cfgBusy, setCfgBusy] = useState(false);
+  const [intervalInput, setIntervalInput] = useState('5');
   const [copiedId, setCopiedId] = useState(null);
   const [nowClock, setNowClock] = useState(() => Date.now());
   const prevLatestIdRef = useRef(null);
+  const lastServerIntervalRef = useRef(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowClock(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    const srvMin = data?.intervalMin;
+    if (fin(srvMin) && srvMin !== lastServerIntervalRef.current) {
+      lastServerIntervalRef.current = srvMin;
+      setIntervalInput(String(srvMin));
+    }
+  }, [data?.intervalMin]);
 
   useEffect(() => {
     const lid = data?.latest?.id;
@@ -151,11 +162,42 @@ export default function CommentaryView() {
   const archive = items.slice(1);
   const pulse = data?.pulse || null;
 
+  const updateConfig = async (payload) => {
+    if (cfgBusy) return;
+    setCfgBusy(true);
+    try {
+      const r = await fetch('/api/commentary/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      });
+      if (r.ok) {
+        const j = await r.json();
+        cmState = { data: j, status: 'live' };
+        if (fin(j?.intervalMin)) {
+          lastServerIntervalRef.current = j.intervalMin;
+          setIntervalInput(String(j.intervalMin));
+        }
+        notifyCm();
+      }
+    } finally {
+      setCfgBusy(false);
+    }
+  };
+
+  const handleApplyInterval = (e) => {
+    if (e) e.preventDefault();
+    const num = Math.max(1, Math.min(180, Math.round(Number(intervalInput) || 5)));
+    setIntervalInput(String(num));
+    updateConfig({ intervalMin: num, reschedule: true });
+  };
+
   const handleGenerateNow = async () => {
     if (busy) return;
     setBusy(true);
     try {
-      const r = await fetch('/api/commentary/now', { method: 'POST' });
+      const r = await fetch('/api/commentary/now', { method: 'POST', credentials: 'same-origin' });
       if (r.ok) {
         const j = await r.json();
         cmState = { data: j, status: 'live' };
@@ -177,33 +219,70 @@ export default function CommentaryView() {
     } catch {}
   };
 
-  if (!data || !latest) {
+  if (!data) {
     return (
       <p className="loading">
         {status === 'error'
           ? 'Piyasa yorum motoruna ulaşılamadı.'
-          : 'Canlı 5 dakikalık piyasa yorum motoru hazırlanıyor...'}
+          : 'Canlı piyasa yorum motoru hazırlanıyor...'}
       </p>
     );
   }
 
-  const nextInMs = Math.max(0, (data.nextAt || nowClock) - nowClock);
-  const kindBadge = (k) =>
-    k === 'alert' ? { txt: '⚡ ACİL KIRILIM', cls: 'warn' } : k === 'manual' ? { txt: 'ANLIK ÜRETİM', cls: 'flat' } : { txt: '5DK PERİYODİK', cls: 'up2' };
+  const autoEnabled = data.autoEnabled !== false;
+  const intervalMin = data.intervalMin || 5;
+  const nextInMs = autoEnabled && data.nextAt ? Math.max(0, data.nextAt - nowClock) : 0;
+  const kindBadge = (k, itemMin) =>
+    k === 'alert'
+      ? { txt: '⚡ ACİL KIRILIM', cls: 'warn' }
+      : k === 'manual'
+      ? { txt: 'ANLIK ÜRETİM', cls: 'flat' }
+      : { txt: `${itemMin || intervalMin}DK PERİYODİK`, cls: 'up2' };
 
   return (
     <div className="radar cm-screen">
       {/* Üst Kontrol Çubuğu */}
       <div className="ob-bar">
-        <span className={`status ${status === 'live' ? 'live' : 'polling'}`}>
-          OTOMATİK YORUM · 5 DK'DA BİR
-        </span>
+        <button
+          type="button"
+          className={`cm-auto-toggle ${autoEnabled ? 'on' : 'off'}`}
+          disabled={cfgBusy}
+          onClick={() => updateConfig({ enabled: !autoEnabled })}
+          title={autoEnabled ? 'Otomatik yorum üretimini durdur (OFF)' : 'Otomatik yorum üretimini başlat (ON)'}
+        >
+          <span className="cm-toggle-dot" />
+          <span>Oto Yorum: {autoEnabled ? 'ON' : 'OFF'}</span>
+        </button>
+
+        <form className="cm-int-form" onSubmit={handleApplyInterval}>
+          <span className="dim">Aralık:</span>
+          <input
+            type="number"
+            min={1}
+            max={180}
+            step={1}
+            value={intervalInput}
+            onChange={(e) => setIntervalInput(e.target.value)}
+            aria-label="Otomatik yorum aralığı (dakika)"
+            className="cm-int-input"
+          />
+          <span className="dim">dk</span>
+          <button
+            type="submit"
+            className="textbtn"
+            disabled={cfgBusy}
+            title="Yeni dakika aralığını uygula"
+          >
+            Uygula
+          </button>
+        </form>
+
         <span className="sep">·</span>
         <span
           className={`rd-pill ${data.aiEnabled ? 'up' : 'flat'}`}
           title={
             data.aiEnabled
-              ? 'Gemini Flash API bağlı — her 5dk yorum yapay zeka ile doğal dilde üretiliyor'
+              ? `Gemini Flash API bağlı — her ${intervalMin}dk yorum yapay zeka ile doğal dilde üretiliyor`
               : 'Render ortam değişkenlerine GEMINI_API_KEY eklendiğinde Gemini Flash AI otomatik devreye girer'
           }
         >
@@ -211,7 +290,13 @@ export default function CommentaryView() {
         </span>
         <span className="sep">·</span>
         <span className="dim" style={{ fontSize: 11 }}>
-          Sonraki: <b style={{ color: 'var(--text)' }}>{fmtCountdown(nextInMs)}</b>
+          {autoEnabled ? (
+            <>
+              Sonraki: <b style={{ color: 'var(--text)' }}>{fmtCountdown(nextInMs)}</b>
+            </>
+          ) : (
+            <b style={{ color: 'var(--warn)' }}>Duraklatıldı (OFF)</b>
+          )}
         </span>
         <span className="sep">·</span>
         <span className="dim" style={{ fontSize: 11 }}>
@@ -223,7 +308,7 @@ export default function CommentaryView() {
         <div className="rd-fbtns" role="group" aria-label="Yorum filtresi">
           {[
             ['all', 'Tümü'],
-            ['periodic', '5dk Özetler'],
+            ['periodic', 'Periyodik'],
             ['alert', 'Acil Kırılımlar'],
           ].map(([id, lbl]) => (
             <button key={id} type="button" className={`rd-fbtn ${filter === id ? 'active' : ''}`} onClick={() => setFilter(id)}>
@@ -236,7 +321,7 @@ export default function CommentaryView() {
           type="button"
           className={`textbtn ${soundOn ? 'on' : ''}`}
           onClick={() => setSoundOn((v) => !v)}
-          title="Yeni 5dk yorum geldiğinde hafif bildirim sesi çal"
+          title="Yeni yorum geldiğinde hafif bildirim sesi çal"
         >
           Ses: {soundOn ? 'Açık' : 'Kapalı'}
         </button>
@@ -246,7 +331,7 @@ export default function CommentaryView() {
           className="textbtn on"
           disabled={busy}
           onClick={handleGenerateNow}
-          title="5 dakikayı beklemeden şu anki canlı verilerle yeni yorum üret"
+          title="Süreyi beklemeden şu anki canlı verilerle yeni yorum üret"
         >
           {busy ? 'Üretiliyor...' : '⚡ Şimdi Yorum Üret'}
         </button>
@@ -254,14 +339,23 @@ export default function CommentaryView() {
 
       {/* 2 Sütunlu Tek Ekran Çalışma Alanı */}
       <div className="cm-main">
-        {/* SOL ANA ALAN: Öne Çıkan Güncel Yorum + Kronolojik 5dk Akış */}
+        {/* SOL ANA ALAN: Öne Çıkan Güncel Yorum + Kronolojik Akış */}
         <section className="cm-feed">
           {/* En Güncel Yorum Kartı */}
+          {!latest ? (
+            <div className="cm-hero flat">
+              <p className="cm-hero-text dim">
+                Henüz üretilmiş yorum yok. Otomatik yorumu <b>ON</b> konumuna getirebilir veya <b>⚡ Şimdi Yorum Üret</b> ile anlık yorum oluşturabilirsin.
+              </p>
+            </div>
+          ) : (
           <article className={`cm-hero ${latest.tone}`}>
             <div className="cm-card-head">
               <div className="cm-head-left">
                 <span className={`rd-pill ${latest.tone}`}>{latest.mood}</span>
-                <span className={`rd-pill ${kindBadge(latest.kind).cls}`}>{kindBadge(latest.kind).txt}</span>
+                <span className={`rd-pill ${kindBadge(latest.kind, latest.intervalMin).cls}`}>
+                  {kindBadge(latest.kind, latest.intervalMin).txt}
+                </span>
                 {latest.ai ? <span className="rd-pill up">✨ Gemini AI</span> : null}
                 {latest.triggerReason ? <span className="cm-trigger">{latest.triggerReason}</span> : null}
               </div>
@@ -309,18 +403,32 @@ export default function CommentaryView() {
               </div>
             ) : null}
           </article>
+          )}
 
-          {/* Geçmiş 5dk Yorum Akışı */}
+          {/* Geçmiş Yorum Akışı */}
           <div className="cm-list-head">
             <span>GEÇMİŞ YORUM AKIŞI ({archive.length})</span>
-            <span className="dim">Her 5 dakikada yeni bülten otomatik üste düşer</span>
+            <span className="dim">
+              {autoEnabled
+                ? `Her ${intervalMin} dakikada yeni bülten otomatik üste düşer`
+                : 'Otomatik yorum duraklatıldı (OFF) — yeni yorum otomatik düşmez'}
+            </span>
           </div>
 
           <div className="cm-list">
             {archive.length === 0 ? (
               <div className="cm-empty">
-                İlk canlı bülten yayında. <b>{fmtCountdown(nextInMs)}</b> sonra sonraki 5 dakikalık yorum otomatik eklenecek (veya yukarıdan{' '}
-                <b>⚡ Şimdi Yorum Üret</b> ile hemen yeni bir kayıt düşebilirsin).
+                {autoEnabled ? (
+                  <>
+                    İlk canlı bülten yayında. <b>{fmtCountdown(nextInMs)}</b> sonra sonraki {intervalMin} dakikalık yorum otomatik eklenecek (veya yukarıdan{' '}
+                    <b>⚡ Şimdi Yorum Üret</b> ile hemen yeni bir kayıt düşebilirsin).
+                  </>
+                ) : (
+                  <>
+                    Otomatik yorum şu an <b>OFF</b> konumunda. Yukarıdan <b>Oto Yorum: ON</b> yaparak belirlediğin {intervalMin} dakikalık periyodu başlatabilir veya{' '}
+                    <b>⚡ Şimdi Yorum Üret</b> ile manuel yorum alabilirsin.
+                  </>
+                )}
               </div>
             ) : (
               archive.map((item) => (

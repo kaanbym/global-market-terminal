@@ -234,12 +234,37 @@ function kickSseForSid(sid) {
 }
 const auth = createAuthManager({ dataDir: DATA_DIR, onKickSession: kickSseForSid });
 
-// ── 5 Dakikalık Canlı Piyasa Yorum Akışı (Otomatik + Acil Kırılım) ──
-const COMMENTARY_INTERVAL_MS = 5 * 60_000;
+// ── Dinamik Canlı Piyasa Yorum Akışı (Ayarlanabilir Dakika + On/Off + Acil Kırılım) ──
+const COMMENTARY_CFG_FILE = path.join(DATA_DIR, 'commentary-config.json');
+let commentaryEnabled = true;
+let commentaryIntervalMin = 5;
+let commentaryTimer = null;
 let commentaryItems = [];
-let nextCommentaryAt = Date.now() + 14_000;
+let nextCommentaryAt = null;
 let lastAlertCommentaryAt = 0;
 let lastManualCommentaryAt = 0;
+
+try {
+  if (fs.existsSync(COMMENTARY_CFG_FILE)) {
+    const cfg = JSON.parse(fs.readFileSync(COMMENTARY_CFG_FILE, 'utf8'));
+    if (typeof cfg?.enabled === 'boolean') commentaryEnabled = cfg.enabled;
+    const m = Number(cfg?.intervalMin);
+    if (Number.isFinite(m) && m >= 1 && m <= 180) commentaryIntervalMin = Math.round(m);
+  }
+} catch {
+  /* varsayılan: açık, 5 dk */
+}
+
+function saveCommentaryConfig() {
+  try {
+    fs.writeFileSync(
+      COMMENTARY_CFG_FILE,
+      JSON.stringify({ enabled: commentaryEnabled, intervalMin: commentaryIntervalMin })
+    );
+  } catch {
+    /* ignore */
+  }
+}
 
 try {
   if (fs.existsSync(COMMENTARY_FILE)) {
@@ -297,8 +322,10 @@ function buildCommentaryPulse() {
 function commentaryPayload() {
   return {
     now: Date.now(),
-    intervalSec: COMMENTARY_INTERVAL_MS / 1000,
-    nextAt: nextCommentaryAt,
+    autoEnabled: commentaryEnabled,
+    intervalMin: commentaryIntervalMin,
+    intervalSec: commentaryIntervalMin * 60,
+    nextAt: commentaryEnabled ? nextCommentaryAt : null,
     aiEnabled: Boolean((process.env.GEMINI_API_KEY || '').trim()),
     count: commentaryItems.length,
     latest: commentaryItems[0] || null,
@@ -323,6 +350,31 @@ function broadcastCommentary() {
   }
 }
 
+function scheduleNextCommentary(delayMs = commentaryIntervalMin * 60_000) {
+  if (commentaryTimer) {
+    clearTimeout(commentaryTimer);
+    commentaryTimer = null;
+  }
+  if (!commentaryEnabled) {
+    nextCommentaryAt = null;
+    return;
+  }
+  const wait = Math.max(1000, delayMs);
+  nextCommentaryAt = Date.now() + wait;
+  commentaryTimer = setTimeout(async () => {
+    commentaryTimer = null;
+    if (!commentaryEnabled) {
+      nextCommentaryAt = null;
+      return;
+    }
+    await generateCommentary('periodic').catch(() => {});
+    if (commentaryEnabled) {
+      scheduleNextCommentary(commentaryIntervalMin * 60_000);
+      broadcastCommentary();
+    }
+  }, wait);
+}
+
 async function generateCommentary(kind = 'periodic', triggerReason = null) {
   const radarSnap = radar.snapshot();
   const obSnap = radar.orderbookSnapshot();
@@ -330,6 +382,7 @@ async function generateCommentary(kind = 'periodic', triggerReason = null) {
   const prev = commentaryItems[0] || null;
   let entry = buildCommentaryEntry({ radarSnap, obSnap, xyzSnap, prevEntry: prev, kind, triggerReason });
   if (!entry) return null;
+  entry.intervalMin = commentaryIntervalMin;
   entry = await polishWithGeminiIfConfigured(entry, prev);
   commentaryItems.unshift(entry);
   if (commentaryItems.length > 48) commentaryItems.length = 48;
@@ -338,21 +391,18 @@ async function generateCommentary(kind = 'periodic', triggerReason = null) {
   } catch {
     /* ignore disk write failure */
   }
-  if (kind === 'periodic') nextCommentaryAt = Date.now() + COMMENTARY_INTERVAL_MS;
   broadcastCommentary();
   return entry;
 }
 
-// İlk yorum 14 sn sonra (mumlar ısınınca) üretilir, ardından her 5 dakikada bir otomatik
-setTimeout(() => {
-  generateCommentary('periodic').catch(() => {});
-  setInterval(() => {
-    generateCommentary('periodic').catch(() => {});
-  }, COMMENTARY_INTERVAL_MS);
-}, 14_000);
+// Otomatik yorum açıksa 14 sn sonra ilk yorumu üret, ardından seçilen dakikada bir devam et
+if (commentaryEnabled) {
+  scheduleNextCommentary(14_000);
+}
 
-// Kritik rejim kırılımlarında acil bülten (3 dk soğuma süresiyle spam önlenir)
+// Kritik rejim kırılımlarında acil bülten (sadece otomatik yorum AÇIKKEN, 3 dk soğuma süresiyle)
 setInterval(() => {
+  if (!commentaryEnabled) return;
   const now = Date.now();
   if (now - lastAlertCommentaryAt < 3 * 60_000 || !commentaryItems.length) return;
   const r = radar.snapshot();
@@ -1001,11 +1051,48 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/commentary' && req.method === 'GET') {
-    if (commentaryItems.length === 0) {
+    if (commentaryItems.length === 0 && commentaryEnabled) {
       await generateCommentary('periodic').catch(() => {});
     }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(commentaryPayload()));
+    return;
+  }
+
+  if (url.pathname === '/api/commentary/config' && req.method === 'POST') {
+    try {
+      const raw = await readBody(req);
+      const body = raw ? JSON.parse(raw) : {};
+      let changed = false;
+      if (typeof body.enabled === 'boolean' && body.enabled !== commentaryEnabled) {
+        commentaryEnabled = body.enabled;
+        changed = true;
+      }
+      if (body.intervalMin !== undefined) {
+        const parsed = Math.round(Number(body.intervalMin));
+        if (Number.isFinite(parsed)) {
+          const clamped = Math.max(1, Math.min(180, parsed));
+          if (clamped !== commentaryIntervalMin) {
+            commentaryIntervalMin = clamped;
+            changed = true;
+          }
+        }
+      }
+      if (changed || body.reschedule) {
+        saveCommentaryConfig();
+        if (commentaryEnabled) {
+          scheduleNextCommentary(commentaryIntervalMin * 60_000);
+        } else {
+          scheduleNextCommentary(0);
+        }
+        broadcastCommentary();
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(commentaryPayload()));
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Geçersiz yorum ayarı.' }));
+    }
     return;
   }
 
@@ -1027,7 +1114,7 @@ const server = http.createServer(async (req, res) => {
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
-    if (commentaryItems.length === 0) {
+    if (commentaryItems.length === 0 && commentaryEnabled) {
       await generateCommentary('periodic').catch(() => {});
     }
     res.write(`retry: 3000\ndata: ${JSON.stringify(commentaryPayload())}\n\n`);
