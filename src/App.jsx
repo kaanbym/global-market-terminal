@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { GROUPS, LAYOUTS, MARKETS, THEMES, tradeUrl } from './markets.js';
-import RadarView from './Radar.jsx';
+import RadarView, { RadarAlertsView, RadarOverviewView, useRadar } from './Radar.jsx';
 import MarketLogo from './MarketLogo.jsx';
 import {
   addWatchCoin,
@@ -456,7 +456,7 @@ function BentoView({ visible, st, now }) {
               <span className="gbadge">{g.badge}</span>
               <span className="gcount">({items.length})</span>
             </div>
-            <div className="bento-grid">
+            <div className={`bento-grid ${g.id === 'core' ? 'core-grid' : ''}`}>
               {items.map((spec) => {
                 const m = computeRowMetrics(spec, st, now);
                 const dir = dirClass(m.chg1d);
@@ -746,6 +746,7 @@ export default function App() {
   useStoreTick();
   const now = useClock();
   const st = getState();
+  const radar = useRadar();
 
   const [theme, setTheme] = useState(() => {
     const raw = readPref('mt-theme', 'terminal');
@@ -753,7 +754,10 @@ export default function App() {
     const norm = map[raw] || raw;
     return THEMES.some((t) => t.id === norm) ? norm : 'terminal';
   });
-  const [layout, setLayout] = useState(() => readPref('mt-layout', 'radar'));
+  const [layout, setLayout] = useState(() => {
+    const raw = readPref('mt-layout', 'radar');
+    return LAYOUTS.some((l) => l.id === raw) ? raw : 'radar';
+  });
   const [wideMode, setWideMode] = useState(() => readPref('mt-wide', '1') === '1');
   const [grid, setGrid] = useState(() => readPref('mt-grid', '1') !== '0');
   const [filter, setFilter] = useState('');
@@ -773,6 +777,11 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
     writePref('mt-theme', theme);
   }, [theme]);
+
+  const setLayoutPref = (id) => {
+    setLayout(id);
+    writePref('mt-layout', id);
+  };
 
   const q = filter.trim().toLowerCase();
   const visible = useMemo(() => {
@@ -800,82 +809,76 @@ export default function App() {
   }
 
   const activeCount = [...MARKETS, ...st.watchlist].filter((m) => st.present[m.id]).length;
+  const alertCount = radar.data?.events?.length || 0;
+  const isRadarScreen = layout === 'radar' || layout === 'overview' || layout === 'alerts';
   const statusLabel =
     st.status === 'live'
-      ? 'HL LIVE WS'
+      ? 'HL WS'
       : st.status === 'polling'
       ? 'POLLING'
       : st.status === 'reconnecting'
-      ? 'RECONNECTING'
+      ? 'RECONN'
       : st.status === 'error'
       ? 'OFFLINE'
-      : 'LOADING';
+      : 'LOAD';
 
   return (
     <div className="app">
-      <header>
-        <div className="statusline">
-          <div className="brand">
-            <span className={`dot ${st.status}`} aria-hidden="true" />
-            <span className={`status ${st.status}`}>{statusLabel}</span>
-            <span className="sep">·</span>
-            <span className={`status ${st.spotStatus === 'live' ? 'live' : 'polling'}`}>
-              SPOT {st.spotStatus === 'live' ? 'LIVE' : '...'}
-            </span>
-            <span className="sep">·</span>
-            <span>{st.ready ? `${activeCount} piyasa` : 'bağlanıyor...'}</span>
-            {st.snapSpanMin > 0 ? (
-              <>
-                <span className="sep">·</span>
-                <span
-                  className={st.snapSpanMin >= 240 ? 'status live' : ''}
-                  title="7/24 sunucu snapshot geçmişi (240 dk dolduğunda tüm 15/30/60/240m pencereleri tam dolar)"
-                >
-                  OI Geçmişi: {st.snapSpanMin >= 240 ? '4s TAM' : `${st.snapSpanMin}/240 dk`}
-                </span>
-              </>
-            ) : null}
+      <header className="hdr-compact">
+        <div className="hdr-row1">
+          <div className="hdr-brand">
+            <h1>Global Market Terminal</h1>
+            <div
+              className="brand"
+              title="Hyperliquid Public WS/REST + Global Spot/Futures (NQ1!, ES1!, XAUUSD, DXY) · A ≤1 dk · L 1–20 dk · S >20 dk · TRT"
+            >
+              <span className={`dot ${st.status}`} aria-hidden="true" />
+              <span className={`status ${st.status}`}>{statusLabel}</span>
+              <span className="sep">·</span>
+              <span className={`status ${st.spotStatus === 'live' ? 'live' : 'polling'}`}>
+                SPOT {st.spotStatus === 'live' ? 'LIVE' : '...'}
+              </span>
+              <span className="sep">·</span>
+              <span>{st.ready ? `${activeCount}` : '…'}</span>
+              {st.snapSpanMin > 0 ? (
+                <>
+                  <span className="sep">·</span>
+                  <span className={st.snapSpanMin >= 240 ? 'status live' : ''}>
+                    OI {st.snapSpanMin >= 240 ? '4s' : `${st.snapSpanMin}d`}
+                  </span>
+                </>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="segmented nav-screens" role="tablist" aria-label="Ekran seçici">
+            {LAYOUTS.map((l) => (
+              <button
+                key={l.id}
+                type="button"
+                role="tab"
+                aria-selected={layout === l.id}
+                className={`seg-btn ${layout === l.id ? 'active' : ''}`}
+                onClick={() => setLayoutPref(l.id)}
+              >
+                <span>{l.label}</span>
+                {l.id === 'alerts' && alertCount > 0 ? <span className="nav-badge">{alertCount}</span> : null}
+              </button>
+            ))}
           </div>
 
           <div className="status-right">
-            <button type="button" className="textbtn" onClick={() => collapseAll(collapsed.size === 0)}>
-              {collapsed.size === 0 ? 'Daralt' : 'Genişlet'}
-            </button>
+            {layout === 'table' ? (
+              <button type="button" className="textbtn" onClick={() => collapseAll(collapsed.size === 0)}>
+                {collapsed.size === 0 ? 'Daralt' : 'Genişlet'}
+              </button>
+            ) : null}
             <button type="button" className="textbtn" onClick={() => triggerRefresh()}>
               Yenile
             </button>
             <time dateTime={new Date(now).toISOString()}>{fmtClock(now)}</time>
           </div>
         </div>
-
-        <div className="title-row">
-          <h1>Global Market Terminal — Hyperliquid &amp; Spot (24x7)</h1>
-          <div className="segmented" role="group" aria-label="Görünüm seçici">
-            {LAYOUTS.map((l) => (
-              <button
-                key={l.id}
-                type="button"
-                className={`seg-btn ${layout === l.id ? 'active' : ''}`}
-                onClick={() => {
-                  setLayout(l.id);
-                  writePref('mt-layout', l.id);
-                }}
-              >
-                {l.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <p className="legend">
-          Hyperliquid Public WS/REST + Global Spot/Futures
-          <span className="sep">·</span>
-          <span className="letter A">A</span> ≤1 dk
-          <span className="letter L">L</span> 1–20 dk
-          <span className="letter S">S</span> &gt;20 dk
-          <span className="sep">·</span>
-          Europe/Istanbul (TRT)
-        </p>
 
         <div className="tools">
           <div className="tools-left">
@@ -911,7 +914,7 @@ export default function App() {
                       writePref('mt-wide', '1');
                     }}
                   >
-                    23 Sütun (15/30/60/240m Açık)
+                    23 Sütun
                   </button>
                   <button
                     type="button"
@@ -921,7 +924,7 @@ export default function App() {
                       writePref('mt-wide', '0');
                     }}
                   >
-                    Kompakt (Satır Detay)
+                    Kompakt
                   </button>
                 </div>
                 <button
@@ -960,109 +963,123 @@ export default function App() {
         </div>
       </header>
 
-      <div className="scroll">
-        {layout === 'radar' ? <RadarView q={filter} /> : null}
+      <main className="workspace">
+        {layout === 'radar' ? <RadarView q={filter} onNavigate={setLayoutPref} /> : null}
+        {layout === 'overview' ? <RadarOverviewView /> : null}
+        {layout === 'alerts' ? <RadarAlertsView q={filter} /> : null}
 
-        {layout !== 'radar' && !st.ready && st.status !== 'error' ? <p className="loading">Canlı piyasa verileri yükleniyor...</p> : null}
-
-        {st.ready && layout === 'table' ? (
-          <table className={`${grid ? 'grid' : ''} ${wideMode ? 'has-super' : ''}`}>
-            <thead>
-              {wideMode ? (
-                <tr className="super">
-                  <th colSpan={8} style={{ textAlign: 'left' }}>
-                    Piyasa &amp; Fiyat
-                  </th>
-                  <th colSpan={5} className="super-fund">
-                    Funding APR (15–240m)
-                  </th>
-                  <th colSpan={5} className="super-oi">
-                    Open Interest (15–240m Δ)
-                  </th>
-                  <th colSpan={5} style={{ textAlign: 'left' }}>
-                    Hacim &amp; Referans
-                  </th>
-                </tr>
-              ) : null}
-              <tr className="cols">
-                <th className="ticker">Ticker</th>
-                <th className="dex-h">Dex</th>
-                <th className="name">Name</th>
-                <th style={{ textAlign: 'center' }}>Spark</th>
-                <th title="Anlık Mark / Spot Fiyat">Price</th>
-                <th title="1 Günlük Net Fark">1D Net</th>
-                <th title="1 Günlük % Değişim">1D%</th>
-                <th title="48 Saatlik % Değişim">2D%</th>
-                <th title="Anlık Yıllıklandırılmış Funding (Saatlik × 24 × 365)">Fund APR</th>
-                {wideMode ? (
-                  <>
-                    <th title="15 dk önceki Funding APR">F 15m</th>
-                    <th title="30 dk önceki Funding APR">F 30m</th>
-                    <th title="60 dk önceki Funding APR">F 60m</th>
-                    <th title="240 dk (4s) önceki Funding APR">F 240m</th>
-                  </>
-                ) : null}
-                <th title="Open Interest (USD)">OI</th>
-                {wideMode ? (
-                  <>
-                    <th title="15 dk OI % Değişim">OI 15m</th>
-                    <th title="30 dk OI % Değişim">OI 30m</th>
-                    <th title="60 dk OI % Değişim">OI 60m</th>
-                    <th title="240 dk OI % Değişim">OI 240m</th>
-                  </>
-                ) : null}
-                <th title="24 Saatlik Hacim">Vol 24h</th>
-                <th>Ref</th>
-                <th title="Oracle / Referans Fiyat">Ref Px</th>
-                <th title="(Mark − Ref) / Ref">vs Ref</th>
-                <th>Updated</th>
-              </tr>
-            </thead>
-            <tbody>
-              {GROUPS.map((g) => {
-                const rows = visible.filter((x) => x.group === g.id);
-                if (rows.length === 0) return null;
-                const isCol = collapsed.has(g.id);
-                return (
-                  <Fragment key={g.id}>
-                    <tr className="group">
-                      <td colSpan={wideMode ? 23 : 15}>
-                        <button type="button" className="group-btn" onClick={() => toggleGroup(g.id)}>
-                          <span>{isCol ? '▶' : '▼'}</span>
-                          <span>{g.title}</span>
-                          <span className="gbadge">{g.badge}</span>
-                          <span className="gcount">({rows.length})</span>
-                        </button>
-                      </td>
-                    </tr>
-                    {!isCol
-                      ? rows.map((spec) => (
-                          <TableRow
-                            key={spec.id}
-                            spec={spec}
-                            st={st}
-                            now={now}
-                            wideMode={wideMode}
-                            expanded={expandedId === spec.id}
-                            onToggleExpand={(id) => setExpandedId((cur) => (cur === id ? null : id))}
-                          />
-                        ))
-                      : null}
-                  </Fragment>
-                );
-              })}
-              {visible.length === 0 ? (
-                <tr>
-                  <td colSpan={wideMode ? 23 : 15} className="empty-msg">
-                    Filtreye uyan piyasa yok.
-                  </td>
-                </tr>
-              ) : null}
-            </tbody>
-          </table>
+        {!isRadarScreen && !st.ready && st.status !== 'error' ? (
+          <p className="loading">Canlı piyasa verileri yükleniyor...</p>
         ) : null}
 
-        {st.ready && layout === 'bento' ? <BentoView visible={visible} st={st} now={now} /> : null}
+        {st.ready && layout === 'table' ? (
+          <div className="screen-scroll">
+            <table className={`price-table ${grid ? 'grid' : ''} ${wideMode ? 'has-super' : ''}`}>
+              <thead>
+                {wideMode ? (
+                  <tr className="super">
+                    <th colSpan={8} style={{ textAlign: 'left' }}>
+                      Piyasa &amp; Fiyat
+                    </th>
+                    <th colSpan={5} className="super-fund">
+                      Funding APR (15–240m)
+                    </th>
+                    <th colSpan={5} className="super-oi">
+                      Open Interest (15–240m Δ)
+                    </th>
+                    <th colSpan={5} style={{ textAlign: 'left' }}>
+                      Hacim &amp; Referans
+                    </th>
+                  </tr>
+                ) : null}
+                <tr className="cols">
+                  <th className="ticker">Ticker</th>
+                  <th className="dex-h">Dex</th>
+                  <th className="name">Name</th>
+                  <th style={{ textAlign: 'center' }}>Spark</th>
+                  <th title="Anlık Mark / Spot Fiyat">Price</th>
+                  <th title="1 Günlük Net Fark">1D Net</th>
+                  <th title="1 Günlük % Değişim">1D%</th>
+                  <th title="48 Saatlik % Değişim">2D%</th>
+                  <th title="Anlık Yıllıklandırılmış Funding (Saatlik × 24 × 365)">Fund APR</th>
+                  {wideMode ? (
+                    <>
+                      <th title="15 dk önceki Funding APR">F 15m</th>
+                      <th title="30 dk önceki Funding APR">F 30m</th>
+                      <th title="60 dk önceki Funding APR">F 60m</th>
+                      <th title="240 dk (4s) önceki Funding APR">F 240m</th>
+                    </>
+                  ) : null}
+                  <th title="Open Interest (USD)">OI</th>
+                  {wideMode ? (
+                    <>
+                      <th title="15 dk OI % Değişim">OI 15m</th>
+                      <th title="30 dk OI % Değişim">OI 30m</th>
+                      <th title="60 dk OI % Değişim">OI 60m</th>
+                      <th title="240 dk OI % Değişim">OI 240m</th>
+                    </>
+                  ) : null}
+                  <th title="24 Saatlik Hacim">Vol 24h</th>
+                  <th>Ref</th>
+                  <th title="Oracle / Referans Fiyat">Ref Px</th>
+                  <th title="(Mark − Ref) / Ref">vs Ref</th>
+                  <th title="A ≤1 dk · L 1–20 dk · S >20 dk (TRT)">Updated</th>
+                </tr>
+              </thead>
+              <tbody>
+                {GROUPS.map((g) => {
+                  const rows = visible.filter((x) => x.group === g.id);
+                  if (rows.length === 0) return null;
+                  const isCol = !q && collapsed.has(g.id);
+                  return (
+                    <Fragment key={g.id}>
+                      <tr className={`group ${g.id === 'core' ? 'core-group' : ''}`}>
+                        <td colSpan={wideMode ? 23 : 15}>
+                          <button type="button" className="group-btn" onClick={() => toggleGroup(g.id)}>
+                            <span>{isCol ? '▶' : '▼'}</span>
+                            <span>
+                              {g.id === 'core' ? '★ ' : ''}
+                              {g.title}
+                            </span>
+                            <span className="gbadge">{g.badge}</span>
+                            <span className="gcount">({rows.length})</span>
+                          </button>
+                        </td>
+                      </tr>
+                      {!isCol
+                        ? rows.map((spec) => (
+                            <TableRow
+                              key={spec.id}
+                              spec={spec}
+                              st={st}
+                              now={now}
+                              wideMode={wideMode}
+                              expanded={expandedId === spec.id}
+                              onToggleExpand={(id) => setExpandedId((cur) => (cur === id ? null : id))}
+                            />
+                          ))
+                        : null}
+                    </Fragment>
+                  );
+                })}
+                {visible.length === 0 ? (
+                  <tr>
+                    <td colSpan={wideMode ? 23 : 15} className="empty-msg">
+                      Filtreye uyan piyasa yok.
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+
+        {st.ready && layout === 'bento' ? (
+          <div className="screen-scroll">
+            <BentoView visible={visible} st={st} now={now} />
+          </div>
+        ) : null}
+
         {st.ready && layout === 'cockpit' ? (
           <CockpitView
             visible={visible}
@@ -1072,16 +1089,7 @@ export default function App() {
             onSelect={setSelectedId}
           />
         ) : null}
-        {st.ready && layout === 'columns' ? <ColumnsView visible={visible} st={st} now={now} /> : null}
-
-        <footer>
-          Hyperliquid verileri canlı olarak <code>wss://api.hyperliquid.xyz/ws</code> ve{' '}
-          <code>https://api.hyperliquid.xyz/info</code> üzerinden; klasik spot/vadeli verileri (NQ1!, ES1!, XAU/USD,
-          DXY) <code>/api/spot</code> üzerinden anlık çekilir. 60m ve 240m Funding verileri Hyperliquid{' '}
-          <code>fundingHistory</code> ile ilk açılışta dolar; 15m/30m Funding ve 15m/30m/60m/240m OI değişimleri
-          sunucu + tarayıcı 1 dakikalık snapshot birikimiyle anlık hesaplanır.
-        </footer>
-      </div>
+      </main>
     </div>
   );
 }

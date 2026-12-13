@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import { fmtPx, fmtPct, fmtCompact, fmtClock } from './format.js';
 import MarketLogo from './MarketLogo.jsx';
 
-// ───────────────────────── veri ─────────────────────────
+// ───────────────────────── paylaşılan canlı veri deposu ─────────────────────────
 let radarState = { data: null, status: 'connecting' };
 const radarSubs = new Set();
 let radarStarted = false;
@@ -71,7 +71,7 @@ function ensureRadarStarted() {
   }, 2000);
 }
 
-function useRadar() {
+export function useRadar() {
   const [, setTick] = useState(0);
   useEffect(() => {
     ensureRadarStarted();
@@ -198,7 +198,12 @@ const REG_ORDER = [
 ];
 
 function GroupCard({ g }) {
-  const tone = g.headline.includes('LONG') || g.headline.includes('YUKARI') ? 'up' : g.headline.includes('SHORT') || g.headline.includes('AŞAĞI') ? 'down' : 'flat';
+  const tone =
+    g.headline.includes('LONG') || g.headline.includes('YUKARI')
+      ? 'up'
+      : g.headline.includes('SHORT') || g.headline.includes('AŞAĞI')
+      ? 'down'
+      : 'flat';
   return (
     <div className={`rd-gcard ${tone} ${g.id === 'core' ? 'core' : ''}`}>
       <div className="rd-gtitle">
@@ -282,7 +287,7 @@ function CrossAssetStrip({ items, onSelect }) {
             key={x.id}
             className={`rd-xcard ${x.priority ? 'priority' : ''}`}
             onClick={x.marketId && onSelect ? () => onSelect(x.marketId) : undefined}
-            title={x.marketId ? `${x.title} detayını aç/kapat` : undefined}
+            title={x.marketId ? `${x.title} detay analizini aç` : undefined}
           >
             <div className="rd-xhead">
               <span className="rd-xtitle">
@@ -340,23 +345,62 @@ function CompBars({ title, b }) {
   );
 }
 
-function Detail({ m, validation }) {
+// Sağdan açılan detay paneli (tabloyu kaydırmadan derin analiz)
+function DetailDrawer({ m, validation, onClose }) {
+  useEffect(() => {
+    if (!m) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [m, onClose]);
+
+  if (!m) return null;
   const v15 = validation?.perId?.[`${m.id}:15`];
   const v60 = validation?.perId?.[`${m.id}:60`];
   const flowSpan = m.spark?.flowSpanMin || 60;
+
   return (
-    <div className="rd-detail">
-      <p className="rd-story">{m.story}</p>
-      <div className="rd-detail-grid">
-        <div className="rd-chart">
-          <div className="rd-chart-t">Fiyat · 60dk</div>
-          <Spark points={m.spark?.px} width={220} height={54} />
-          <div className="rd-chart-t">Open Interest (USD) · son {flowSpan}dk</div>
-          <Spark points={m.spark?.oi} width={220} height={54} color="var(--blue)" />
-          <div className="rd-chart-t">Kümülatif CVD (taker alış − satış) · son {flowSpan}dk</div>
-          <Spark points={m.spark?.cvd} width={220} height={54} zero />
+    <div className="rd-drawer-backdrop" onClick={onClose}>
+      <aside className="rd-drawer" onClick={(e) => e.stopPropagation()} aria-label={`${m.ticker} detay analizi`}>
+        <div className="rd-drawer-head">
+          <div className="rd-drawer-id">
+            <MarketLogo id={m.id} ticker={m.ticker} coin={m.coin} size={22} />
+            <div>
+              <div className="rd-drawer-tk">
+                <span>{m.ticker}</span>
+                <span className="rd-drawer-px">{fmtPx(m.px)}</span>
+                <span className={`rd-pill ${m.verdict?.tone || 'flat'}`}>{m.verdict?.label || 'DENGEDE / İZLE'}</span>
+              </div>
+              <div className="dim" style={{ fontSize: 10.5 }}>
+                {m.name} · {m.coin} · 24s {fmtPct(m.chg24, 2)} · OI {fmtCompact(m.oiUsd)}
+              </div>
+            </div>
+          </div>
+          <button type="button" className="textbtn" onClick={onClose} aria-label="Detayı kapat">
+            ✕ Kapat
+          </button>
         </div>
-        <div>
+
+        <div className="rd-drawer-body">
+          <p className="rd-story">{m.story}</p>
+
+          <div className="rd-drawer-charts">
+            <div>
+              <div className="rd-chart-t">Fiyat · 60dk</div>
+              <Spark points={m.spark?.px} width={150} height={46} />
+            </div>
+            <div>
+              <div className="rd-chart-t">OI (USD) · {flowSpan}dk</div>
+              <Spark points={m.spark?.oi} width={150} height={46} color="var(--blue)" />
+            </div>
+            <div>
+              <div className="rd-chart-t">CVD · {flowSpan}dk</div>
+              <Spark points={m.spark?.cvd} width={150} height={46} zero />
+            </div>
+          </div>
+
           <table className="rd-wtable">
             <thead>
               <tr>
@@ -367,7 +411,6 @@ function Detail({ m, validation }) {
                 <th>z</th>
                 <th>CVD</th>
                 <th>Akış</th>
-                <th>Hacim</th>
                 <th>Rejim</th>
               </tr>
             </thead>
@@ -387,10 +430,6 @@ function Detail({ m, validation }) {
                     <td className={sgnCls(w.cvd)}>{fmtUsdS(w.cvd)}</td>
                     <td className={sgnCls(w.flow, 0.05)}>{fin(w.flow) ? `${Math.round(w.flow * 100)}` : '—'}</td>
                     <td>
-                      {fmtCompact(w.vol)}
-                      {!w.covered ? <span className="dim" title="Pencere henüz tam dolmadı"> *</span> : null}
-                    </td>
-                    <td>
                       <RegimePill r={m.regime[W]} />
                     </td>
                   </tr>
@@ -398,6 +437,12 @@ function Detail({ m, validation }) {
               })}
             </tbody>
           </table>
+
+          <div className="rd-drawer-comps">
+            <CompBars title="15dk Eğilim" b={m.bias[15]} />
+            <CompBars title="60dk Eğilim" b={m.bias[60]} />
+          </div>
+
           <div className="rd-kv">
             <span>
               Fiyatlama: <span className={`rd-pill ${m.pricing?.tone || 'flat'}`}>{m.pricing?.label || 'ADİL DEĞER'}</span> · Basis{' '}
@@ -405,12 +450,12 @@ function Detail({ m, validation }) {
               <b className={sgnCls(m.premBps)}>{fmtBps(m.premBps)} bps</b>
             </span>
             <span>
-              Funding APR <b>{fmtPct(m.fundApr, 1)}</b> · Tahmini Sonraki Funding APR{' '}
+              Funding APR <b>{fmtPct(m.fundApr, 1)}</b> · Sonraki{' '}
               <b className={sgnCls(m.nextFundApr)}>{fmtPct(m.nextFundApr, 1)}</b> · 24s ort {fmtPct(m.fund24Apr, 1)} · Δ15dk{' '}
               {fmtPct(m.fundVelApr, 2)}
             </span>
             <span>
-              Likidite Kayması (Impact Skew): <b className={sgnCls(m.impactSkewBps)}>{fmtBps(m.impactSkewBps, 2)} bps</b> · Defter ±%0.3: alış{' '}
+              Impact Skew: <b className={sgnCls(m.impactSkewBps)}>{fmtBps(m.impactSkewBps, 2)} bps</b> · Defter ±%0.3: alış{' '}
               {fmtCompact(m.bookBidUsd)} / satış {fmtCompact(m.bookAskUsd)} · spread {fmtBps(m.spreadBps, 2)} bps
             </span>
             <span>
@@ -421,11 +466,30 @@ function Detail({ m, validation }) {
             </span>
           </div>
         </div>
-        <div>
-          <CompBars title="15dk Eğilim" b={m.bias[15]} />
-          <CompBars title="60dk Eğilim" b={m.bias[60]} />
-        </div>
-      </div>
+      </aside>
+    </div>
+  );
+}
+
+function RadarStatusBar({ data, status, children }) {
+  const uptimeMin = Math.round((data.now - data.startedAt) / 60_000);
+  const oiReady = data.markets.filter((m) => m.oiReady).length;
+  return (
+    <div className="rd-topbar">
+      <span className={`status ${status === 'live' ? 'live' : 'polling'}`}>
+        RADAR {status === 'live' ? 'CANLI (1sn)' : status === 'polling' ? 'POLLING' : status.toUpperCase()}
+      </span>
+      <span className="sep">·</span>
+      <span className={data.ws === 'live' ? 'status live' : 'status polling'}>HL WS {data.ws === 'live' ? 'BAĞLI' : data.ws}</span>
+      <span className="sep">·</span>
+      <span title="Sunucu tarafında 5 sn örnekleme, 60 dk OI penceresi için yeterli geçmiş">
+        OI: {oiReady}/{data.markets.length}
+      </span>
+      <span className="sep">·</span>
+      <span>{uptimeMin} dk</span>
+      <span className="sep">·</span>
+      <span>{fmtClock(data.now)}</span>
+      {children}
     </div>
   );
 }
@@ -447,10 +511,10 @@ const FILTERS = [
   { id: 'risk', label: 'Yüksek Risk' },
 ];
 
-// ───────────────────────── ana görünüm ─────────────────────────
-export default function RadarView({ q = '' }) {
+// ───────────────────────── EKRAN 1: CANLI POZİSYON RADARI (TAM EKRAN TABLO) ─────────────────────────
+export default function RadarView({ q = '', onNavigate }) {
   const { data, status } = useRadar();
-  const [expanded, setExpanded] = useState(() => new Set(['xyz100']));
+  const [selectedId, setSelectedId] = useState(null);
   const [collapsedGroups, setCollapsedGroups] = useState(() => new Set(['other']));
   const [sort, setSort] = useState('default');
   const [modeFilter, setModeFilter] = useState('all');
@@ -485,16 +549,6 @@ export default function RadarView({ q = '' }) {
     );
   }
 
-  const v = data.validation;
-  const uptimeMin = Math.round((data.now - data.startedAt) / 60_000);
-  const oiReady = data.markets.filter((m) => m.oiReady).length;
-  const toggle = (id) =>
-    setExpanded((prev) => {
-      const n = new Set(prev);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
-      return n;
-    });
   const toggleGroup = (gid) =>
     setCollapsedGroups((prev) => {
       const n = new Set(prev);
@@ -503,128 +557,114 @@ export default function RadarView({ q = '' }) {
       return n;
     });
 
-  const primaryGroups = data.groups.filter((g) => !g.secondary);
+  const selectedMarket = selectedId ? data.markets.find((m) => m.id === selectedId) || null : null;
+  const priorityCross = (data.crossAssets || []).filter((x) => x.priority);
+  const coreGroup = data.groups.find((g) => g.id === 'core');
+  const latestEvent = data.events?.[0] || null;
+
   const groupsInOrder = data.groups.map((g) => ({ ...g, rows: rows.filter((r) => r.group === g.id) }));
   const flat = sort !== 'default';
   const autoExpand = q.trim().length > 0 || modeFilter !== 'all';
 
   const renderRow = (m) => {
-    const isOpen = expanded.has(m.id);
+    const isSel = selectedId === m.id;
     const b15Score = m.bias[15]?.score;
     const rowDir = fin(b15Score) ? (b15Score >= 15 ? 'up' : b15Score <= -15 ? 'down' : 'flat') : 'flat';
     return (
-      <Fragment key={m.id}>
-        <tr className={`rd-row ${rowDir} ${m.group === 'core' ? 'core' : ''} ${m.stale ? 'stale' : ''}`} onClick={() => toggle(m.id)}>
-          <td className="ticker">
-            <span className="tk-cell">
-              <span className="exp-caret">{isOpen ? '▼' : '▶'}</span>
-              <MarketLogo id={m.id} ticker={m.ticker} coin={m.coin} size={15} />
-              <span className="rd-tk">{m.ticker}</span>
-            </span>
-          </td>
-          <td className="num px">{fmtPx(m.px)}</td>
-          <td className="rd-sparkcell">
-            <Spark points={m.spark?.px} width={36} height={18} />
-          </td>
-          <td>
-            <span className={`rd-pill ${m.verdict?.tone || 'flat'}`}>{m.verdict?.label || 'DENGEDE / İZLE'}</span>
-          </td>
-          <td>
-            <BiasCell b={m.bias[15]} />
-          </td>
-          <td>
-            <BiasCell b={m.bias[60]} />
-          </td>
-          <td>
-            <RegimePill r={m.regime[15]} />
-          </td>
-          <td>
-            <RegimePill r={m.regime[60]} />
-          </td>
-          <td>
-            <CrowdMeter v={m.crowd} />
-          </td>
-          <td>
-            <RiskCell risk={m.risk} />
-          </td>
-          <td className={`num ${sgnCls(m.w[5].ret)}`}>{fmtPct(m.w[5].ret, 2)}</td>
-          <td className={`num ${sgnCls(m.w[15].ret)}`}>{fmtPct(m.w[15].ret, 2)}</td>
-          <td className={`num ${sgnCls(m.w[60].ret)}`}>{fmtPct(m.w[60].ret, 2)}</td>
-          <td
-            className={`num rd-oi ${sgnCls(m.w[15].oi)}`}
-            title={
-              fin(m.w[15].oiZ)
-                ? `z ${m.w[15].oiZ}${m.w[15].oiPartial ? ` (~${m.w[15].oiSpanMin} dk biriken pencere)` : ''}`
-                : 'OI geçmişi birikiyor'
-            }
-          >
-            {fmtPct(m.w[15].oi, 2)}
-            {m.w[15].oiPartial && fin(m.w[15].oi) ? <small className="dim"> ~{Math.max(1, Math.round(m.w[15].oiSpanMin))}d</small> : null}
-          </td>
-          <td
-            className={`num rd-oi ${sgnCls(m.w[60].oi)}`}
-            title={
-              fin(m.w[60].oiZ)
-                ? `z ${m.w[60].oiZ}${m.w[60].oiPartial ? ` (~${m.w[60].oiSpanMin} dk biriken pencere)` : ''}`
-                : 'OI geçmişi birikiyor'
-            }
-          >
-            {fmtPct(m.w[60].oi, 2)}
-            {m.w[60].oiPartial && fin(m.w[60].oi) ? <small className="dim"> ~{Math.max(1, Math.round(m.w[60].oiSpanMin))}d</small> : null}
-          </td>
-          <td
-            className={`num ${sgnCls(m.w[15].cvd)}`}
-            title={fin(m.w[15].flow) ? `Taker alış payı %${Math.round(((1 + m.w[15].flow) / 2) * 100)}` : ''}
-          >
-            <span className="rd-cvdcell">
-              <span>{fmtUsdS(m.w[15].cvd)}</span>
-              <DivBar v={fin(m.w[15].flow) ? m.w[15].flow * 2 : null} width={32} />
-            </span>
-          </td>
-          <td className="ctr" title={fin(m.imb) ? `Defter dengesi ${Math.round(m.imb * 100)}` : ''}>
-            <DivBar v={m.imb} width={30} />
-          </td>
-          <td className={`num ${sgnCls(m.basisBps)}`} title={`Fiyatlama: ${m.pricing?.label || '—'} · HL prim ${fmtBps(m.premBps)} bps`}>
-            {fmtBps(m.basisBps)}
-            <small className="dim"> z{fin(m.basisZ) ? m.basisZ.toFixed(1) : '—'}</small>
-          </td>
-          <td
-            className="num rd-fund"
-            title={`Tahmini sonraki ${fmtPct(m.nextFundApr, 1)} · 24s ort ${fmtPct(m.fund24Apr, 1)} · Δ15dk ${fmtPct(m.fundVelApr, 2)}`}
-          >
-            {fmtPct(m.fundApr, 1)}
-            {fin(m.fundVelApr) && Math.abs(m.fundVelApr) > 0.0005 ? (
-              <small className={sgnCls(m.fundVelApr)}>{m.fundVelApr > 0 ? ' ▲' : ' ▼'}</small>
-            ) : null}
-          </td>
-        </tr>
-        {isOpen ? (
-          <tr className="rd-detail-row">
-            <td colSpan={19}>
-              <Detail m={m} validation={v} />
-            </td>
-          </tr>
-        ) : null}
-      </Fragment>
+      <tr
+        key={m.id}
+        className={`rd-row ${rowDir} ${m.group === 'core' ? 'core' : ''} ${isSel ? 'selected' : ''} ${m.stale ? 'stale' : ''}`}
+        onClick={() => setSelectedId((cur) => (cur === m.id ? null : m.id))}
+        title="Detay grafikleri ve bileşenleri için tıkla"
+      >
+        <td className="ticker">
+          <span className="tk-cell">
+            <MarketLogo id={m.id} ticker={m.ticker} coin={m.coin} size={15} />
+            <span className="rd-tk">{m.ticker}</span>
+          </span>
+        </td>
+        <td className="num px">{fmtPx(m.px)}</td>
+        <td className="rd-sparkcell">
+          <Spark points={m.spark?.px} width={36} height={18} />
+        </td>
+        <td>
+          <span className={`rd-pill ${m.verdict?.tone || 'flat'}`}>{m.verdict?.label || 'DENGEDE / İZLE'}</span>
+        </td>
+        <td>
+          <BiasCell b={m.bias[15]} />
+        </td>
+        <td>
+          <BiasCell b={m.bias[60]} />
+        </td>
+        <td>
+          <RegimePill r={m.regime[15]} />
+        </td>
+        <td>
+          <RegimePill r={m.regime[60]} />
+        </td>
+        <td>
+          <CrowdMeter v={m.crowd} />
+        </td>
+        <td>
+          <RiskCell risk={m.risk} />
+        </td>
+        <td className={`num ${sgnCls(m.w[5].ret)}`}>{fmtPct(m.w[5].ret, 2)}</td>
+        <td className={`num ${sgnCls(m.w[15].ret)}`}>{fmtPct(m.w[15].ret, 2)}</td>
+        <td className={`num ${sgnCls(m.w[60].ret)}`}>{fmtPct(m.w[60].ret, 2)}</td>
+        <td
+          className={`num rd-oi ${sgnCls(m.w[15].oi)}`}
+          title={
+            fin(m.w[15].oiZ)
+              ? `z ${m.w[15].oiZ}${m.w[15].oiPartial ? ` (~${m.w[15].oiSpanMin} dk biriken pencere)` : ''}`
+              : 'OI geçmişi birikiyor'
+          }
+        >
+          {fmtPct(m.w[15].oi, 2)}
+          {m.w[15].oiPartial && fin(m.w[15].oi) ? <small className="dim"> ~{Math.max(1, Math.round(m.w[15].oiSpanMin))}d</small> : null}
+        </td>
+        <td
+          className={`num rd-oi ${sgnCls(m.w[60].oi)}`}
+          title={
+            fin(m.w[60].oiZ)
+              ? `z ${m.w[60].oiZ}${m.w[60].oiPartial ? ` (~${m.w[60].oiSpanMin} dk biriken pencere)` : ''}`
+              : 'OI geçmişi birikiyor'
+          }
+        >
+          {fmtPct(m.w[60].oi, 2)}
+          {m.w[60].oiPartial && fin(m.w[60].oi) ? <small className="dim"> ~{Math.max(1, Math.round(m.w[60].oiSpanMin))}d</small> : null}
+        </td>
+        <td
+          className={`num ${sgnCls(m.w[15].cvd)}`}
+          title={fin(m.w[15].flow) ? `Taker alış payı %${Math.round(((1 + m.w[15].flow) / 2) * 100)}` : ''}
+        >
+          <span className="rd-cvdcell">
+            <span>{fmtUsdS(m.w[15].cvd)}</span>
+            <DivBar v={fin(m.w[15].flow) ? m.w[15].flow * 2 : null} width={32} />
+          </span>
+        </td>
+        <td className="ctr" title={fin(m.imb) ? `Defter dengesi ${Math.round(m.imb * 100)}` : ''}>
+          <DivBar v={m.imb} width={30} />
+        </td>
+        <td className={`num ${sgnCls(m.basisBps)}`} title={`Fiyatlama: ${m.pricing?.label || '—'} · HL prim ${fmtBps(m.premBps)} bps`}>
+          {fmtBps(m.basisBps)}
+          <small className="dim"> z{fin(m.basisZ) ? m.basisZ.toFixed(1) : '—'}</small>
+        </td>
+        <td
+          className="num rd-fund"
+          title={`Tahmini sonraki ${fmtPct(m.nextFundApr, 1)} · 24s ort ${fmtPct(m.fund24Apr, 1)} · Δ15dk ${fmtPct(m.fundVelApr, 2)}`}
+        >
+          {fmtPct(m.fundApr, 1)}
+          {fin(m.fundVelApr) && Math.abs(m.fundVelApr) > 0.0005 ? (
+            <small className={sgnCls(m.fundVelApr)}>{m.fundVelApr > 0 ? ' ▲' : ' ▼'}</small>
+          ) : null}
+        </td>
+      </tr>
     );
   };
 
   return (
-    <div className="radar">
-      <div className="rd-topbar">
-        <span className={`status ${status === 'live' ? 'live' : 'polling'}`}>
-          RADAR {status === 'live' ? 'CANLI (1sn)' : status === 'polling' ? 'POLLING' : status.toUpperCase()}
-        </span>
-        <span className="sep">·</span>
-        <span className={data.ws === 'live' ? 'status live' : 'status polling'}>HL WS {data.ws === 'live' ? 'BAĞLI' : data.ws}</span>
-        <span className="sep">·</span>
-        <span title="Sunucu tarafında 5 sn örnekleme, 60 dk OI penceresi için yeterli geçmiş">
-          OI hazır: {oiReady}/{data.markets.length}
-        </span>
-        <span className="sep">·</span>
-        <span>Çalışma: {uptimeMin} dk</span>
-        <span className="sep">·</span>
-        <span>Son: {fmtClock(data.now)}</span>
+    <div className="radar rd-screen">
+      <RadarStatusBar data={data} status={status}>
         <div className="rd-fbtns" role="group" aria-label="Hızlı senaryo filtresi">
           {FILTERS.map((f) => (
             <button
@@ -645,160 +685,355 @@ export default function RadarView({ q = '' }) {
             </option>
           ))}
         </select>
-      </div>
+      </RadarStatusBar>
 
-      <div className="rd-groups">
-        {primaryGroups.map((g) => (
-          <GroupCard key={g.id} g={g} />
-        ))}
-        <div className="rd-gcard rd-val">
-          <div className="rd-gtitle">Sinyal İsabeti (son 24s, |bias|≥15)</div>
-          {[15, 60].map((h) => (
-            <div key={h} className="rd-valrow">
-              <b>{h}dk</b>
-              <span>
-                Tümü: {v?.[h]?.all?.n ? `%${v[h].all.hit} isabet · ${v[h].all.n} sinyal · ort ${fmtBps(v[h].all.edgeBps, 1)} bps` : 'veri birikiyor'}
-              </span>
-              <span>
-                Güçlü (≥40): {v?.[h]?.strong?.n ? `%${v[h].strong.hit} · ${v[h].strong.n}` : '—'}
-              </span>
-            </div>
-          ))}
-          <p className="dim rd-note">
-            Her dakika tüm eğilim skorları kaydedilir; 15/60 dk sonra gerçekleşen fiyatla karşılaştırılır. Bu oranlar oturmadan sinyallere körü körüne güvenme.
-          </p>
-        </div>
-      </div>
+      {/* Kompakt tek satır Öncelikli Şerit (Nasdaq · S&P 500 · Ons Altın + Son Alarm) */}
+      <div className="rd-focusbar">
+        {coreGroup ? (
+          <button
+            type="button"
+            className={`rd-pulse-pill ${coreGroup.headline.includes('LONG') || coreGroup.headline.includes('YUKARI') ? 'up' : coreGroup.headline.includes('SHORT') || coreGroup.headline.includes('AŞAĞI') ? 'down' : 'flat'}`}
+            onClick={() => onNavigate?.('overview')}
+            title="Özet & Makas ekranını aç"
+          >
+            <span>★ ÖNCELİKLİ:</span>
+            <b>{coreGroup.headline}</b>
+          </button>
+        ) : null}
 
-      <CrossAssetStrip items={data.crossAssets} onSelect={toggle} />
-
-      <div className="rd-alertbar">
-        <b className="rd-warn">⚡ SON ALARMLAR:</b>
-        {data.events.length === 0 ? (
-          <span className="dim">Piyasa izleniyor — tasfiye, agresif giriş ve hacim patlamaları anlık düşer</span>
-        ) : (
-          data.events.slice(0, 5).map((e) => (
-            <span
-              key={`bar-${e.t}-${e.id}-${e.type}`}
-              className={`rd-alertchip ${e.side > 0 ? 'up' : e.side < 0 ? 'down' : ''}`}
-              title={`${fmtClock(e.t)} — ${e.detail}`}
+        {priorityCross.map((x) => {
+          const spreadBps = x.vsSpotBps ?? x.vsOracleBps;
+          return (
+            <button
+              key={x.id}
+              type="button"
+              className={`rd-focuschip ${selectedId === x.marketId ? 'active' : ''}`}
+              onClick={() => setSelectedId((cur) => (cur === x.marketId ? null : x.marketId))}
+              title={`${x.title} · ${x.note} (detay için tıkla)`}
             >
-              <time className="dim">{new Date(e.t).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour12: false })}</time>
-              <MarketLogo id={e.id} ticker={e.ticker} size={13} />
-              <b>{e.ticker}</b>
-              <span className={e.side > 0 ? 'up' : e.side < 0 ? 'down' : ''}>{e.title}</span>
-            </span>
-          ))
-        )}
+              <MarketLogo id={x.marketId || x.id} ticker={x.perpLabel} size={14} />
+              <span className="rd-fck">{x.title}</span>
+              <b>{fmtPx(x.perpPx)}</b>
+              <span className={sgnCls(spreadBps, 2)}>{fin(spreadBps) ? `${fmtBps(spreadBps)}bp` : ''}</span>
+              {x.verdict?.label ? <span className={`rd-pill ${x.verdict.tone || 'flat'}`}>{x.verdict.label}</span> : null}
+            </button>
+          );
+        })}
+
+        <span className="rd-spacer" />
+
+        {latestEvent ? (
+          <button
+            type="button"
+            className={`rd-alertchip rd-alertbtn ${latestEvent.side > 0 ? 'up' : latestEvent.side < 0 ? 'down' : ''}`}
+            onClick={() => onNavigate?.('alerts')}
+            title="Tüm canlı alarmları aç"
+          >
+            <span className="rd-warn">⚡</span>
+            <MarketLogo id={latestEvent.id} ticker={latestEvent.ticker} size={13} />
+            <b>{latestEvent.ticker}</b>
+            <span className={latestEvent.side > 0 ? 'up' : latestEvent.side < 0 ? 'down' : ''}>{latestEvent.title}</span>
+          </button>
+        ) : null}
       </div>
 
-      <div className="rd-main">
-        <div className="rd-tablewrap">
-          <table className="grid rd-table">
-            <thead>
-              <tr className="cols">
-                <th className="ticker">Ticker</th>
-                <th>Fiyat</th>
-                <th style={{ textAlign: 'center' }}>60dk</th>
-                <th style={{ textAlign: 'left' }} title="Pozisyonlanma + Momentum + Risk net özeti">Karar / Senaryo</th>
-                <th style={{ textAlign: 'left' }}>Eğilim 15dk</th>
-                <th style={{ textAlign: 'left' }}>Eğilim 60dk</th>
-                <th style={{ textAlign: 'left' }}>Durum 15dk</th>
-                <th style={{ textAlign: 'left' }}>Durum 60dk</th>
-                <th style={{ textAlign: 'left' }} title="−100 short kalabalık … +100 long kalabalık">Crowding</th>
-                <th style={{ textAlign: 'left' }}>Risk</th>
-                <th title="5 dk fiyat değişimi">Δ5dk</th>
-                <th>Δ15dk</th>
-                <th>Δ60dk</th>
-                <th title="Open Interest (kontrat) 15 dk değişim">OI 15dk</th>
-                <th title="Open Interest (kontrat) 60 dk değişim">OI 60dk</th>
-                <th title="15 dk taker alış − taker satış (USD) + akış barı">CVD 15dk</th>
-                <th style={{ textAlign: 'center' }} title="Emir defteri dengesi (mid ±%0.3)">Defter</th>
-                <th title="(Mark − Oracle)/Oracle bps, 60dk z-skoru">Basis</th>
-                <th title="Anlık funding APR, ▲▼ 15dk yön">Fund</th>
+      {/* Tam ekran Radar Tablosu */}
+      <div className="rd-tablewrap rd-tablewrap-full">
+        <table className="grid rd-table">
+          <thead>
+            <tr className="cols">
+              <th className="ticker">Ticker</th>
+              <th>Fiyat</th>
+              <th style={{ textAlign: 'center' }}>60dk</th>
+              <th style={{ textAlign: 'left' }} title="Pozisyonlanma + Momentum + Risk net özeti">Karar / Senaryo</th>
+              <th style={{ textAlign: 'left' }}>Eğilim 15dk</th>
+              <th style={{ textAlign: 'left' }}>Eğilim 60dk</th>
+              <th style={{ textAlign: 'left' }}>Durum 15dk</th>
+              <th style={{ textAlign: 'left' }}>Durum 60dk</th>
+              <th style={{ textAlign: 'left' }} title="−100 short kalabalık … +100 long kalabalık">Crowding</th>
+              <th style={{ textAlign: 'left' }}>Risk</th>
+              <th title="5 dk fiyat değişimi">Δ5dk</th>
+              <th>Δ15dk</th>
+              <th>Δ60dk</th>
+              <th title="Open Interest (kontrat) 15 dk değişim">OI 15dk</th>
+              <th title="Open Interest (kontrat) 60 dk değişim">OI 60dk</th>
+              <th title="15 dk taker alış − taker satış (USD) + akış barı">CVD 15dk</th>
+              <th style={{ textAlign: 'center' }} title="Emir defteri dengesi (mid ±%0.3)">Defter</th>
+              <th title="(Mark − Oracle)/Oracle bps, 60dk z-skoru">Basis</th>
+              <th title="Anlık funding APR, ▲▼ 15dk yön">Fund</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={19} className="empty-msg">
+                  Bu filtreye uyan piyasa yok.
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              {rows.length === 0 ? (
-                <tr>
-                  <td colSpan={19} className="empty-msg">
-                    Bu filtreye uyan piyasa yok.
-                  </td>
-                </tr>
-              ) : flat ? (
-                rows.map(renderRow)
-              ) : (
-                groupsInOrder.map((g) => {
-                  if (!g.rows.length) return null;
-                  const isCol = !autoExpand && collapsedGroups.has(g.id);
-                  return (
-                    <Fragment key={g.id}>
-                      <tr className={`group ${g.id === 'core' ? 'core-group' : ''}`}>
-                        <td colSpan={19}>
-                          <button type="button" className="group-btn" onClick={() => toggleGroup(g.id)}>
-                            <span>{isCol ? '▶' : '▼'}</span>
-                            <span>
-                              {g.id === 'core' ? '★ ' : ''}
-                              {g.title}
-                            </span>
-                            <span className="gcount">({g.rows.length})</span>
-                            {isCol && g.secondary ? <span className="gbadge">Tıkla aç</span> : null}
-                          </button>
-                        </td>
-                      </tr>
-                      {!isCol ? g.rows.map(renderRow) : null}
-                    </Fragment>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+            ) : flat ? (
+              rows.map(renderRow)
+            ) : (
+              groupsInOrder.map((g) => {
+                if (!g.rows.length) return null;
+                const isCol = !autoExpand && collapsedGroups.has(g.id);
+                return (
+                  <Fragment key={g.id}>
+                    <tr className={`group ${g.id === 'core' ? 'core-group' : ''}`}>
+                      <td colSpan={19}>
+                        <button type="button" className="group-btn" onClick={() => toggleGroup(g.id)}>
+                          <span>{isCol ? '▶' : '▼'}</span>
+                          <span>
+                            {g.id === 'core' ? '★ ' : ''}
+                            {g.title}
+                          </span>
+                          <span className="gcount">({g.rows.length})</span>
+                          {isCol && g.secondary ? <span className="gbadge">Tıkla aç</span> : null}
+                        </button>
+                      </td>
+                    </tr>
+                    {!isCol ? g.rows.map(renderRow) : null}
+                  </Fragment>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <DetailDrawer m={selectedMarket} validation={data.validation} onClose={() => setSelectedId(null)} />
+    </div>
+  );
+}
+
+// ───────────────────────── EKRAN 2: ÖZET & MAKAS (TEK EKRAN KOKPİT ÖZETİ) ─────────────────────────
+export function RadarOverviewView() {
+  const { data, status } = useRadar();
+  const [selectedId, setSelectedId] = useState(null);
+
+  if (!data) {
+    return (
+      <p className="loading">
+        {status === 'error' ? 'Radar sunucusuna ulaşılamadı.' : 'Piyasa özeti yükleniyor...'}
+      </p>
+    );
+  }
+
+  const v = data.validation;
+  const primaryGroups = data.groups.filter((g) => !g.secondary);
+  const active = data.markets.filter((m) => !m.stale);
+  const topLong = [...active]
+    .filter((m) => fin(m.bias?.[15]?.score) && m.bias[15].score > 0)
+    .sort((a, b) => (b.bias[15].score || 0) - (a.bias[15].score || 0))
+    .slice(0, 6);
+  const topShort = [...active]
+    .filter((m) => fin(m.bias?.[15]?.score) && m.bias[15].score < 0)
+    .sort((a, b) => (a.bias[15].score || 0) - (b.bias[15].score || 0))
+    .slice(0, 6);
+  const topActive = [...active]
+    .sort((a, b) => {
+      const ra = (a.risk?.value || 0) * 10 + Math.abs(a.w?.[15]?.oiZ || 0) * 10 + Math.abs(a.crowd || 0) * 0.1;
+      const rb = (b.risk?.value || 0) * 10 + Math.abs(b.w?.[15]?.oiZ || 0) * 10 + Math.abs(b.crowd || 0) * 0.1;
+      return rb - ra;
+    })
+    .slice(0, 6);
+
+  const selectedMarket = selectedId ? data.markets.find((m) => m.id === selectedId) || null : null;
+
+  const renderLeader = (m, mode) => (
+    <button
+      key={m.id}
+      type="button"
+      className="rd-lrow"
+      onClick={() => setSelectedId(m.id)}
+    >
+      <span className="tk-cell">
+        <MarketLogo id={m.id} ticker={m.ticker} coin={m.coin} size={16} />
+        <b className="rd-tk">{m.ticker}</b>
+      </span>
+      <span className="rd-lpx">{fmtPx(m.px)}</span>
+      <span className={`rd-pill ${m.verdict?.tone || 'flat'}`}>{m.verdict?.label || 'DENGEDE'}</span>
+      {mode === 'risk' ? (
+        <span className="rd-lval">
+          {m.risk?.value >= 5 ? <RiskCell risk={m.risk} /> : <span className={sgnCls(m.w[15].oi)}>OI {fmtPct(m.w[15].oi, 2)}</span>}
+        </span>
+      ) : (
+        <span className={`rd-lval ${sgnCls(m.bias[15]?.score, 10)}`}>
+          {m.bias[15]?.score > 0 ? `+${m.bias[15].score}` : m.bias[15]?.score}
+          <small className="dim"> · {fmtUsdS(m.w[15]?.cvd)}</small>
+        </span>
+      )}
+    </button>
+  );
+
+  return (
+    <div className="radar rd-screen">
+      <RadarStatusBar data={data} status={status}>
+        <span className="rd-spacer" />
+        <span className="dim">Herhangi bir karta veya satıra tıklayarak anlık 60dk detay analizini açabilirsin</span>
+      </RadarStatusBar>
+
+      <div className="rd-overview-body">
+        <div className="rd-groups">
+          {primaryGroups.map((g) => (
+            <GroupCard key={g.id} g={g} />
+          ))}
+          <div className="rd-gcard rd-val">
+            <div className="rd-gtitle">Sinyal İsabeti (son 24s, |bias|≥15)</div>
+            {[15, 60].map((h) => (
+              <div key={h} className="rd-valrow">
+                <b>{h}dk</b>
+                <span>
+                  Tümü: {v?.[h]?.all?.n ? `%${v[h].all.hit} isabet · ${v[h].all.n} sinyal · ort ${fmtBps(v[h].all.edgeBps, 1)} bps` : 'veri birikiyor'}
+                </span>
+                <span>Güçlü (≥40): {v?.[h]?.strong?.n ? `%${v[h].strong.hit} · ${v[h].strong.n}` : '—'}</span>
+              </div>
+            ))}
+            <p className="dim rd-note">
+              Her dakika tüm eğilim skorları kaydedilir; 15/60 dk sonra gerçekleşen fiyatla karşılaştırılır.
+            </p>
+          </div>
         </div>
 
-        <aside className="rd-side">
-          <div>
-            <div className="rd-side-title">Alarm Akışı</div>
-            {data.events.length === 0 ? <p className="dim rd-note">Henüz alarm yok. Tasfiye, agresif giriş, rejim değişimi ve hacim patlamaları burada akar.</p> : null}
-            <ul className="rd-events">
-              {data.events.map((e) => (
-                <li key={`${e.t}-${e.id}-${e.type}`} className={e.side > 0 ? 'up' : e.side < 0 ? 'down' : 'flat'}>
+        <CrossAssetStrip items={data.crossAssets} onSelect={setSelectedId} />
+
+        <div className="rd-leaders">
+          <section className="rd-lpanel">
+            <div className="rd-lhead up">↑ En Güçlü Long / Alıcı Momentum (15dk)</div>
+            <div className="rd-llist">
+              {topLong.length ? topLong.map((m) => renderLeader(m, 'long')) : <p className="dim rd-note">Belirgin alıcı sinyal yok.</p>}
+            </div>
+          </section>
+
+          <section className="rd-lpanel">
+            <div className="rd-lhead down">↓ En Güçlü Short / Satıcı Momentum (15dk)</div>
+            <div className="rd-llist">
+              {topShort.length ? topShort.map((m) => renderLeader(m, 'short')) : <p className="dim rd-note">Belirgin satıcı sinyal yok.</p>}
+            </div>
+          </section>
+
+          <section className="rd-lpanel">
+            <div className="rd-lhead rd-warn">⚡ En Hareketli OI · Squeeze / Çözülme Radarı</div>
+            <div className="rd-llist">
+              {topActive.length ? topActive.map((m) => renderLeader(m, 'risk')) : <p className="dim rd-note">Veri bekleniyor.</p>}
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <DetailDrawer m={selectedMarket} validation={v} onClose={() => setSelectedId(null)} />
+    </div>
+  );
+}
+
+// ───────────────────────── EKRAN 3: CANLI ALARMLAR & REHBER (TEK EKRAN) ─────────────────────────
+const ALERT_FILTERS = [
+  { id: 'all', label: 'Tüm Alarmlar' },
+  { id: 'core', label: '★ Öncelikli (NDX/SP/Altın)' },
+  { id: 'up', label: 'Yukarı / Squeeze ↑' },
+  { id: 'down', label: 'Aşağı / Tasfiye ↓' },
+];
+const CORE_IDS = new Set(['xyz100', 'sp500', 'gold']);
+
+export function RadarAlertsView({ q = '' }) {
+  const { data, status } = useRadar();
+  const [af, setAf] = useState('all');
+  const [selectedId, setSelectedId] = useState(null);
+
+  if (!data) {
+    return (
+      <p className="loading">
+        {status === 'error' ? 'Radar sunucusuna ulaşılamadı.' : 'Alarm akışı bağlanıyor...'}
+      </p>
+    );
+  }
+
+  const ql = q.trim().toLowerCase();
+  const filteredEvents = (data.events || []).filter((e) => {
+    if (af === 'core' && !CORE_IDS.has(e.id)) return false;
+    if (af === 'up' && !(e.side > 0)) return false;
+    if (af === 'down' && !(e.side < 0)) return false;
+    if (ql && !`${e.ticker} ${e.title} ${e.detail}`.toLowerCase().includes(ql)) return false;
+    return true;
+  });
+
+  const selectedMarket = selectedId ? data.markets.find((m) => m.id === selectedId) || null : null;
+
+  return (
+    <div className="radar rd-screen">
+      <RadarStatusBar data={data} status={status}>
+        <div className="rd-fbtns" role="group" aria-label="Alarm filtresi">
+          {ALERT_FILTERS.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              className={`rd-fbtn ${af === f.id ? 'active' : ''}`}
+              onClick={() => setAf(f.id)}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+        <span className="rd-spacer" />
+        <span>{filteredEvents.length} kayıt</span>
+      </RadarStatusBar>
+
+      <div className="rd-alerts-layout">
+        <div className="rd-alerts-pane">
+          <div className="rd-side-title">Canlı Alarm Akışı (Tasfiye · Agresif Giriş · Rejim Değişimi · Hacim Patlaması)</div>
+          {filteredEvents.length === 0 ? (
+            <p className="dim rd-note" style={{ padding: '12px 0' }}>
+              Bu filtreye uyan alarm henüz yok. Piyasa anlık izleniyor.
+            </p>
+          ) : (
+            <ul className="rd-events rd-events-grid">
+              {filteredEvents.map((e) => (
+                <li
+                  key={`${e.t}-${e.id}-${e.type}`}
+                  className={`clickable ${e.side > 0 ? 'up' : e.side < 0 ? 'down' : 'flat'}`}
+                  onClick={() => setSelectedId(e.id)}
+                  title="Ürün detayını aç"
+                >
                   <div className="rd-ev-h">
                     <time>{fmtClock(e.t)}</time>
-                    <MarketLogo id={e.id} ticker={e.ticker} size={13} />
+                    <MarketLogo id={e.id} ticker={e.ticker} size={15} />
                     <b>{e.ticker}</b>
+                    {fin(e.px) ? <span className="dim">{fmtPx(e.px)}</span> : null}
                     <span className="rd-ev-title">{e.title}</span>
                   </div>
                   <div className="rd-ev-d">{e.detail}</div>
                 </li>
               ))}
             </ul>
-          </div>
-          <div>
-            <div className="rd-side-title">Nasıl Okunur?</div>
-            <ul className="rd-legend">
-              <li>
-                <span className="rd-pill up">LONG KURULUYOR</span> fiyat ↑ + OI ↑ → yeni long'lar
-              </li>
-              <li>
-                <span className="rd-pill down">SHORT KURULUYOR</span> fiyat ↓ + OI ↑ → yeni short'lar
-              </li>
-              <li>
-                <span className="rd-pill up2">SHORT KAPANIYOR</span> fiyat ↑ + OI ↓ → short squeeze / kapanış
-              </li>
-              <li>
-                <span className="rd-pill down2">LONG ÇÖZÜLÜYOR</span> fiyat ↓ + OI ↓ → long tasfiyesi
-              </li>
-              <li>
-                <span className="rd-pill warn">BİRİKİYOR</span> fiyat yatay + OI ↑ → yön taker akışından
-              </li>
-              <li>✓ / ✗ : taker akışı (CVD) hareketi teyit ediyor / etmiyor</li>
-              <li>Eşikler oynaklığa göre z-skoru (|z|≥0.6); tüm piyasalar karşılaştırılabilir.</li>
-              <li>Crowding: funding sapması + HL prim + yeni pozisyon birikimi. Aşırı kalabalık taraf ters harekette tasfiye olur → Risk sütunu.</li>
-              <li>Eğilim: momentum + taker akışı + defter + pozisyonlanma + ters crowding ağırlıklı skoru. Güven = bileşenlerin uyumu.</li>
-            </ul>
-          </div>
+          )}
+        </div>
+
+        <aside className="rd-guide-pane">
+          <div className="rd-side-title">Sinyal & Rejim Rehberi (Nasıl Okunur?)</div>
+          <ul className="rd-legend">
+            <li>
+              <span className="rd-pill up">LONG KURULUYOR</span> fiyat ↑ + OI ↑ → yeni long'lar açılıyor
+            </li>
+            <li>
+              <span className="rd-pill down">SHORT KURULUYOR</span> fiyat ↓ + OI ↑ → yeni short'lar açılıyor
+            </li>
+            <li>
+              <span className="rd-pill up2">SHORT KAPANIYOR</span> fiyat ↑ + OI ↓ → short squeeze / kapanış
+            </li>
+            <li>
+              <span className="rd-pill down2">LONG ÇÖZÜLÜYOR</span> fiyat ↓ + OI ↓ → long tasfiyesi / çözülme
+            </li>
+            <li>
+              <span className="rd-pill warn">BİRİKİYOR</span> fiyat yatay + OI ↑ → kırılım yönü taker akışından
+            </li>
+            <li>✓ / ✗ : taker akışı (CVD) hareketi teyit ediyor / etmiyor</li>
+            <li>Eşikler oynaklığa göre z-skoru (|z|≥0.6); tüm piyasalar karşılaştırılabilir.</li>
+            <li>Crowding: funding sapması + HL prim + yeni pozisyon birikimi. Aşırı kalabalık taraf ters harekette tasfiye olur → Risk sütunu.</li>
+            <li>Eğilim: momentum + taker akışı + defter + pozisyonlanma + ters crowding ağırlıklı skoru. Güven = bileşenlerin uyumu.</li>
+          </ul>
         </aside>
       </div>
+
+      <DetailDrawer m={selectedMarket} validation={data.validation} onClose={() => setSelectedId(null)} />
     </div>
   );
 }
