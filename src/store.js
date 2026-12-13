@@ -348,6 +348,9 @@ function startEngine() {
       if (v != null) next.vol = v;
     }
     if (ctx.sourceLabel) next.sourceLabel = ctx.sourceLabel;
+    if ('marketClosed' in ctx) next.marketClosed = Boolean(ctx.marketClosed);
+    if ('closedLabel' in ctx) next.closedLabel = ctx.closedLabel || null;
+    if ('marketTime' in ctx) next.marketTime = ctx.marketTime || null;
 
     if (source === 'ws' && ('markPx' in ctx || 'midPx' in ctx)) {
       next.wsMarkAt = Date.now();
@@ -600,23 +603,19 @@ function startEngine() {
       if (dead) return;
       const core = new Set(['', 'xyz', 'io']);
       const extraDexs = [...new Set(dexs.filter((d) => d?.name && !core.has(d.name)).map((d) => d.name))];
-      const [extraPerps, spotRes] = await Promise.all([
-        Promise.all(
-          extraDexs.map(async (dex) => {
-            try {
-              const [meta, ctxs] = await postHl({ type: 'metaAndAssetCtxs', dex });
-              return { dex, meta, ctxs };
-            } catch {
-              return null;
-            }
-          })
-        ),
-        postHl({ type: 'spotMetaAndAssetCtxs' }).catch(() => null),
-      ]);
-      if (dead) return;
-      for (const r of extraPerps) {
-        if (r?.meta && r?.ctxs) ingestPerpDex(r.dex, r.meta, r.ctxs);
+      for (const dex of extraDexs) {
+        if (dead) return;
+        try {
+          const [meta, ctxs] = await postHl({ type: 'metaAndAssetCtxs', dex });
+          if (meta && ctxs) ingestPerpDex(dex, meta, ctxs);
+        } catch {
+          /* ignore single extra dex */
+        }
+        await new Promise((r) => setTimeout(r, 250));
       }
+      if (dead) return;
+      const spotRes = await postHl({ type: 'spotMetaAndAssetCtxs' }).catch(() => null);
+      if (dead) return;
       if (spotRes) ingestSpot(spotRes[0], spotRes[1]);
       syncCatalog();
       restoreWatchlist();
@@ -626,19 +625,86 @@ function startEngine() {
     }
   }
 
-  async function initialHlLoad() {
-    const coreDexs = ['', 'xyz', 'io'];
-    const perpResults = await Promise.all(
-      coreDexs.map(async (dex) => {
-        try {
-          const [meta, ctxs] = await postHl({ type: 'metaAndAssetCtxs', dex });
-          return { dex, meta, ctxs, error: '' };
-        } catch (err) {
-          return { dex, meta: null, ctxs: null, error: err instanceof Error ? err.message : 'failed' };
+  async function applyServerBootstrap() {
+    try {
+      const res = await fetch('/api/bootstrap', { signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) return { ctxOk: false, candlesCount: 0, fundingCount: 0 };
+      const boot = await res.json();
+      if (dead || !boot) return { ctxOk: false, candlesCount: 0, fundingCount: 0 };
+
+      let ctxOk = false;
+      for (const dex of ['', 'xyz', 'io']) {
+        const pair = boot.ctxByDex?.[dex];
+        if (Array.isArray(pair) && pair[0] && pair[1]) {
+          ingestPerpDex(dex, pair[0], pair[1]);
+          ctxOk = true;
         }
-      })
-    );
+      }
+
+      const now = Date.now();
+      let candlesCount = 0;
+      const nextSparks = { ...state.sparks };
+      const nextBase2d = { ...state.base2d };
+      const nextPriceMt = { ...state.priceMt };
+      for (const [id, rows] of Object.entries(boot.candles15m || {})) {
+        if (!Array.isArray(rows) || !rows.length) continue;
+        const parsed = parseCandles(rows, now);
+        nextSparks[id] = parsed.spark;
+        nextBase2d[id] = parsed.base;
+        nextPriceMt[id] = parsed.priceMt;
+        candlesCount += 1;
+      }
+
+      let fundingCount = 0;
+      for (const [id, fh] of Object.entries(boot.funding24h || {})) {
+        if (!fh) continue;
+        hlFundingHist[id] = fh;
+        fundingCount += 1;
+      }
+
+      if (candlesCount > 0 || fundingCount > 0) {
+        state = {
+          ...state,
+          sparks: nextSparks,
+          base2d: nextBase2d,
+          priceMt: nextPriceMt,
+          candlesReady: state.candlesReady || candlesCount >= 10,
+        };
+      }
+      if (ctxOk) {
+        syncCatalog();
+        if (!catalogLoaded) {
+          catalogLoaded = true;
+          restoreWatchlist();
+        }
+      }
+      recomputeAllMt();
+      scheduleNotify();
+      return { ctxOk, candlesCount, fundingCount };
+    } catch {
+      return { ctxOk: false, candlesCount: 0, fundingCount: 0 };
+    }
+  }
+
+  async function initialHlLoad() {
+    const boot = await applyServerBootstrap();
     if (dead) return;
+    if (boot.ctxOk) {
+      // Ekstra dex kataloğunu ilk yükleme yoğunluğu geçtikten sonra arka planda çek
+      timers.push(window.setTimeout(() => { if (!dead) loadExtendedCatalog(); }, 18_000));
+      return;
+    }
+    const coreDexs = ['', 'xyz', 'io'];
+    const perpResults = [];
+    for (const dex of coreDexs) {
+      try {
+        const [meta, ctxs] = await postHl({ type: 'metaAndAssetCtxs', dex });
+        perpResults.push({ dex, meta, ctxs, error: '' });
+      } catch (err) {
+        perpResults.push({ dex, meta: null, ctxs: null, error: err instanceof Error ? err.message : 'failed' });
+      }
+      if (dead) return;
+    }
 
     let anyOk = false;
     for (const r of perpResults) {
@@ -659,7 +725,7 @@ function startEngine() {
     if (!catalogLoaded) {
       catalogLoaded = true;
       restoreWatchlist();
-      loadExtendedCatalog();
+      timers.push(window.setTimeout(() => { if (!dead) loadExtendedCatalog(); }, 18_000));
     }
   }
 
@@ -671,13 +737,17 @@ function startEngine() {
       if (spec.kind === 'spot') needSpot = true;
       else neededDexs.add(spec.dex);
     }
-    const perpResults = await Promise.all(
-      [...neededDexs].map(async (dex) => {
+    const perpResults = [];
+    for (const dex of neededDexs) {
+      try {
         const [meta, ctxs] = await postHl({ type: 'metaAndAssetCtxs', dex });
-        return { dex, meta, ctxs };
-      })
-    );
-    const spot = needSpot ? await postHl({ type: 'spotMetaAndAssetCtxs' }) : null;
+        perpResults.push({ dex, meta, ctxs });
+      } catch {
+        /* ignore single dex refresh failure */
+      }
+      if (dead) return;
+    }
+    const spot = needSpot ? await postHl({ type: 'spotMetaAndAssetCtxs' }).catch(() => null) : null;
     if (dead) return;
     for (const r of perpResults) ingestPerpDex(r.dex, r.meta, r.ctxs);
     if (spot) ingestSpot(spot[0], spot[1]);
@@ -738,6 +808,9 @@ function startEngine() {
             prevDayPx: m.prevClose,
             dayNtlVlm: m.volumeUsd ?? null,
             sourceLabel: m.source || '',
+            marketClosed: Boolean(m.marketClosed),
+            closedLabel: m.closedLabel || null,
+            marketTime: m.marketTime || null,
           },
           'spot-api'
         );
@@ -776,86 +849,76 @@ function startEngine() {
     return { spark, base, priceMt };
   }
 
-  async function loadCandlesFor(specs) {
-    const hlSpecs = specs.filter((s) => s.kind !== 'tradfi');
-    if (hlSpecs.length === 0) return;
-    let cursor = 0;
-
-    async function worker() {
-      while (cursor < hlSpecs.length) {
-        const spec = hlSpecs[cursor++];
-        if (!spec || dead) return;
-        const coin = state.apiCoin[spec.id] ?? spec.coin;
-        let parsed = null;
-        for (let attempt = 0; attempt < 3 && !parsed; attempt += 1) {
-          try {
-            const now = Date.now();
-            const raw = await postHl({
-              type: 'candleSnapshot',
-              req: { coin, interval: '15m', startTime: now - 180_000_000, endTime: now },
-            });
-            if (dead) return;
-            if (!Array.isArray(raw)) throw new Error('bad candle payload');
-            parsed = parseCandles(raw, now);
-          } catch {
-            if (attempt < 2) await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
-          }
-        }
-        if (dead) return;
-        parsed ??= { spark: [], base: null, priceMt: {} };
-        state = {
-          ...state,
-          sparks: { ...state.sparks, [spec.id]: parsed.spark },
-          base2d: { ...state.base2d, [spec.id]: parsed.base },
-          priceMt: { ...state.priceMt, [spec.id]: parsed.priceMt },
-        };
+  async function loadCandlesFor(specs, onlyMissing = false) {
+    const hlSpecs = specs.filter((s) => s.kind !== 'tradfi' && (!onlyMissing || !state.sparks[s.id]?.length));
+    if (hlSpecs.length === 0) {
+      if (!dead && !state.candlesReady) {
+        state = { ...state, candlesReady: true };
         scheduleNotify();
-        await new Promise((r) => setTimeout(r, 35));
       }
+      return;
     }
-
-    const workers = Math.min(4, Math.max(1, hlSpecs.length));
-    await Promise.all(Array.from({ length: workers }, () => worker()));
+    for (const spec of hlSpecs) {
+      if (dead) return;
+      const coin = state.apiCoin[spec.id] ?? spec.coin;
+      let parsed = null;
+      for (let attempt = 0; attempt < 2 && !parsed; attempt += 1) {
+        try {
+          const now = Date.now();
+          const raw = await postHl({
+            type: 'candleSnapshot',
+            req: { coin, interval: '15m', startTime: now - 180_000_000, endTime: now },
+          });
+          if (dead) return;
+          if (!Array.isArray(raw)) throw new Error('bad candle payload');
+          parsed = parseCandles(raw, now);
+        } catch {
+          if (attempt < 1) await new Promise((r) => setTimeout(r, 800));
+        }
+      }
+      if (dead) return;
+      parsed ??= { spark: [], base: null, priceMt: {} };
+      state = {
+        ...state,
+        sparks: { ...state.sparks, [spec.id]: parsed.spark },
+        base2d: { ...state.base2d, [spec.id]: parsed.base },
+        priceMt: { ...state.priceMt, [spec.id]: parsed.priceMt },
+      };
+      scheduleNotify();
+      await new Promise((r) => setTimeout(r, 220));
+    }
     if (!dead) {
       state = { ...state, candlesReady: true };
       scheduleNotify();
     }
   }
 
-  async function loadFundingHistoryFor(specs) {
-    const perpSpecs = specs.filter((s) => s.kind === 'perp');
+  async function loadFundingHistoryFor(specs, onlyMissing = false) {
+    const perpSpecs = specs.filter((s) => s.kind === 'perp' && (!onlyMissing || !hlFundingHist[s.id]));
     if (perpSpecs.length === 0) return;
-    let cursor = 0;
-
-    async function worker() {
-      while (cursor < perpSpecs.length) {
-        const spec = perpSpecs[cursor++];
-        if (!spec || dead) return;
-        const coin = state.apiCoin[spec.id] ?? spec.coin;
-        try {
-          const now = Date.now();
-          const hist = await postHl({
-            type: 'fundingHistory',
-            coin,
-            startTime: now - 24 * 3600_000,
-          });
-          if (dead || !Array.isArray(hist) || hist.length === 0) continue;
-          const sorted = hist.slice().sort((a, b) => a.time - b.time);
-          const r60 = num(sorted[sorted.length - 1]?.fundingRate);
-          const idx240 = Math.max(0, sorted.length - 4);
-          const r240 = num(sorted[idx240]?.fundingRate);
-          const rates = sorted.map((x) => num(x.fundingRate)).filter((x) => x != null);
-          const avg24h = rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : null;
-          hlFundingHist[spec.id] = { 60: r60, 240: r240, avg24h };
-        } catch {
-          // ignore individual coin funding history errors
-        }
-        await new Promise((r) => setTimeout(r, 30));
+    for (const spec of perpSpecs) {
+      if (dead) return;
+      const coin = state.apiCoin[spec.id] ?? spec.coin;
+      try {
+        const now = Date.now();
+        const hist = await postHl({
+          type: 'fundingHistory',
+          coin,
+          startTime: now - 24 * 3600_000,
+        });
+        if (dead || !Array.isArray(hist) || hist.length === 0) continue;
+        const sorted = hist.slice().sort((a, b) => a.time - b.time);
+        const r60 = num(sorted[sorted.length - 1]?.fundingRate);
+        const idx240 = Math.max(0, sorted.length - 4);
+        const r240 = num(sorted[idx240]?.fundingRate);
+        const rates = sorted.map((x) => num(x.fundingRate)).filter((x) => x != null);
+        const avg24h = rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : null;
+        hlFundingHist[spec.id] = { 60: r60, 240: r240, avg24h };
+      } catch {
+        // ignore individual coin funding history errors
       }
+      await new Promise((r) => setTimeout(r, 240));
     }
-
-    const workers = Math.min(4, Math.max(1, perpSpecs.length));
-    await Promise.all(Array.from({ length: workers }, () => worker()));
     if (!dead) {
       recomputeAllMt();
       scheduleNotify();
@@ -982,15 +1045,32 @@ function startEngine() {
     return [...MARKETS, ...state.watchlist].filter((s) => state.present[s.id]);
   }
 
-  // Boot sequence
+  // Boot sequence (tek /api/bootstrap paketi → tarayıcıda 0 adet 429)
   (async () => {
     connectWs();
     await Promise.all([pollHlRest(), pollClassicSpot(), mergeServerSnapshots()]);
     if (dead) return;
     wsReady = true;
     flushWsQueue();
+    // Sunucu bootstrap henüz yeni ısındıysa 25 sn sonra tek istekte tekrar çek; tarayıcıdan 60 istek fırlatma
     const specs = activeSpecs();
-    await Promise.all([loadCandlesFor(specs), loadFundingHistoryFor(specs)]);
+    const missingCount = specs.filter((s) => s.kind !== 'tradfi' && !state.sparks[s.id]?.length).length;
+    if (missingCount > 3) {
+      timers.push(
+        window.setTimeout(async () => {
+          if (dead) return;
+          await applyServerBootstrap();
+          const stillMissing = activeSpecs().filter((s) => s.kind !== 'tradfi' && !state.sparks[s.id]?.length);
+          if (stillMissing.length && stillMissing.length <= 5) {
+            await loadCandlesFor(stillMissing, true);
+            await loadFundingHistoryFor(stillMissing, true);
+          }
+        }, 22_000)
+      );
+    } else if (missingCount > 0) {
+      await loadCandlesFor(specs, true);
+      await loadFundingHistoryFor(specs, true);
+    }
   })();
 
   // Periodic maintenance timers
@@ -1032,26 +1112,18 @@ function startEngine() {
     }, 60_000)
   );
 
-  // Refresh candles & funding history every 5 min
+  // Refresh candles & funding history every 5 min from server bootstrap cache
   timers.push(
     window.setInterval(() => {
       if (!dead && state.ready) {
-        const specs = activeSpecs();
-        loadCandlesFor(specs);
-        loadFundingHistoryFor(specs);
+        applyServerBootstrap();
       }
     }, 300_000)
   );
 
   const manualRefresh = () => {
     if (dead) return;
-    Promise.all([pollHlRest(), pollClassicSpot(), mergeServerSnapshots()]).then(() => {
-      if (!dead) {
-        const specs = activeSpecs();
-        loadCandlesFor(specs);
-        loadFundingHistoryFor(specs);
-      }
-    });
+    Promise.all([applyServerBootstrap(), pollClassicSpot(), mergeServerSnapshots()]);
   };
 
   refreshHandlers.add(manualRefresh);

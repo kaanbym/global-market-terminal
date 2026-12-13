@@ -184,32 +184,65 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
   let snapshotCache = { at: 0, payload: null };
   let lastMinuteCheck = 0;
 
+  const UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL || '';
+  const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+  const UPSTASH_KEY = 'gmt:radar_state_v1';
+
+  function hydrateState(raw) {
+    if (!raw || typeof raw !== 'object') return 0;
+    const now = Date.now();
+    let count = 0;
+    for (const [id, d] of Object.entries(raw.markets || {})) {
+      const m = byId.get(id);
+      if (!m) continue;
+      m.samples = (d.samples || []).filter((s) => s.t >= now - KEEP_MS);
+      m.cumBuy = d.cumBuy || 0;
+      m.cumSell = d.cumSell || 0;
+      for (const [k, v] of d.minute || []) if (Number(k) >= now - MINUTE_KEEP_MS) m.minute.set(Number(k), v);
+      m.fund24 = d.fund24 ?? null;
+      count += 1;
+    }
+    events = (raw.events || []).filter((e) => e.t >= now - 24 * 3600_000);
+    preds = (raw.preds || []).filter((p) => p.t >= now - 2 * 3600_000);
+    outcomes = (raw.outcomes || []).filter((o) => o.t >= now - 24 * 3600_000);
+    return count;
+  }
+
   // ── kalıcılık ──
-  function load() {
-    if (!FILE || !fs.existsSync(FILE)) return;
-    try {
-      const raw = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-      const now = Date.now();
-      for (const [id, d] of Object.entries(raw.markets || {})) {
-        const m = byId.get(id);
-        if (!m) continue;
-        m.samples = (d.samples || []).filter((s) => s.t >= now - KEEP_MS);
-        m.cumBuy = d.cumBuy || 0;
-        m.cumSell = d.cumSell || 0;
-        for (const [k, v] of d.minute || []) if (Number(k) >= now - MINUTE_KEEP_MS) m.minute.set(Number(k), v);
-        m.fund24 = d.fund24 ?? null;
+  async function load() {
+    if (FILE && fs.existsSync(FILE)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(FILE, 'utf8'));
+        const n = hydrateState(raw);
+        if (n > 0) {
+          log.log(`[radar] geçmiş yüklendi (${n} piyasa)`);
+          return;
+        }
+      } catch (err) {
+        log.error('[radar] yükleme hatası:', err.message);
       }
-      events = (raw.events || []).filter((e) => e.t >= now - 24 * 3600_000);
-      preds = (raw.preds || []).filter((p) => p.t >= now - 2 * 3600_000);
-      outcomes = (raw.outcomes || []).filter((o) => o.t >= now - 24 * 3600_000);
-      log.log(`[radar] geçmiş yüklendi (${Object.keys(raw.markets || {}).length} piyasa)`);
-    } catch (err) {
-      log.error('[radar] yükleme hatası:', err.message);
+    }
+    if (UPSTASH_URL && UPSTASH_TOKEN) {
+      try {
+        const res = await fetch(`${UPSTASH_URL}/get/${encodeURIComponent(UPSTASH_KEY)}`, {
+          headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.ok) {
+          const j = await res.json();
+          if (typeof j?.result === 'string' && j.result.startsWith('{')) {
+            const n = hydrateState(JSON.parse(j.result));
+            log.log(`[radar] bulut geçmişi yüklendi (${n} piyasa)`);
+          }
+        }
+      } catch (err) {
+        log.error('[radar] bulut yükleme hatası:', err.message);
+      }
     }
   }
 
   function persist() {
-    if (!FILE) return;
+    if (!FILE && !(UPSTASH_URL && UPSTASH_TOKEN)) return;
     try {
       const out = { savedAt: Date.now(), markets: {}, events: events.slice(0, 300), preds, outcomes };
       for (const [id, m] of byId) {
@@ -230,9 +263,20 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
           fund24: m.fund24,
         };
       }
-      const tmp = `${FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(out));
-      fs.renameSync(tmp, FILE);
+      const json = JSON.stringify(out);
+      if (FILE) {
+        const tmp = `${FILE}.tmp`;
+        fs.writeFileSync(tmp, json);
+        fs.renameSync(tmp, FILE);
+      }
+      if (UPSTASH_URL && UPSTASH_TOKEN) {
+        fetch(`${UPSTASH_URL}/set/${encodeURIComponent(UPSTASH_KEY)}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, 'Content-Type': 'text/plain' },
+          body: json,
+          signal: AbortSignal.timeout(8000),
+        }).catch(() => {});
+      }
     } catch (err) {
       log.error('[radar] kayıt hatası:', err.message);
     }
@@ -860,15 +904,37 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       swa += wt * Math.abs(c);
       comps.push({ name, w: wt, v: round(c, 2) });
     }
-    if (sw === 0) return { score: null, label: 'VERİ YOK', conf: 0, comps };
+    if (sw === 0) return { score: null, label: 'VERİ YOK', conf: 0, agree: 0, comps };
     const raw = swc / sw;
     const coverage = sw;
     const agree = swa > 0 ? Math.abs(swc) / swa : 0;
     const score = Math.round(100 * tanh(1.8 * raw));
-    const conf = Math.round(100 * agree * coverage);
+    const conf = calibrateConf(score, agree, coverage, h);
     const label =
       score >= 40 ? '↑ GÜÇLÜ' : score >= 15 ? '↑ ZAYIF' : score <= -40 ? '↓ GÜÇLÜ' : score <= -15 ? '↓ ZAYIF' : '→ NÖTR';
-    return { score, label, conf, comps };
+    return { score, label, conf, agree: Math.round(agree * 100), comps };
+  }
+
+  function empiricalHitRate(h) {
+    const arr = outcomes.filter((o) => o.h === h);
+    const n = arr.length;
+    if (n === 0) return { rate: 0.5, n: 0 };
+    const hits = arr.reduce((s, o) => s + o.hit, 0);
+    // Bayesian shrinkage: az örnekte %50 öncüle çek, veri arttıkça gerçek isabete yaklaş
+    const priorW = 12;
+    const effN = Math.min(n, 48);
+    const empirical = hits / n;
+    const blended = (priorW * 0.5 + effN * empirical) / (priorW + effN);
+    return { rate: blended, n };
+  }
+
+  function calibrateConf(score, agree, coverage = 1, h = 15) {
+    const mag = clamp(Math.abs(score || 0) / 50, 0.2, 1);
+    const internal = clamp(0.18 + 0.62 * agree * coverage * (0.4 + 0.6 * mag), 0.12, 0.85);
+    const { rate, n } = empiricalHitRate(h === 60 ? 60 : 15);
+    // Gerçek isabet oranı %50 altındaysa güveni aşağı kırparak kartın aşırı iyimser olmasını engelle
+    const empFactor = n >= 6 ? clamp(rate / 0.52, 0.55, 1.15) : 0.88;
+    return Math.round(clamp(internal * empFactor * 100, 12, 84));
   }
 
   function analyze(m, now) {
@@ -1246,11 +1312,17 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
   }
 
   // ── doğrulama ──
+  const lastPredAt = new Map();
   function recordPredictions(now) {
     for (const m of byId.values()) {
       const a = m.analysis;
       if (!a || a.stale) continue;
-      preds.push({ t: now, id: m.spec.id, px: a.px, b15: a.bias[15].score, b60: a.bias[60].score });
+      // Aynı sinyali her dakika tekrar sayma (5 dk'da 1 bağımsız tahmin kaydı)
+      const prevT = lastPredAt.get(m.spec.id) || 0;
+      if (now - prevT >= 5 * 60_000) {
+        lastPredAt.set(m.spec.id, now);
+        preds.push({ t: now, id: m.spec.id, px: a.px, b15: a.bias[15].score, b60: a.bias[60].score });
+      }
     }
     for (const p of preds) {
       const m = byId.get(p.id);
@@ -1261,9 +1333,10 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         p[k] = 1;
         const b = p[`b${h}`];
         const fpx = pxAt(m, p.t + h * 60_000);
-        if (b == null || !fin(fpx) || !fin(p.px) || Math.abs(b) < 15) continue;
+        // Sadece anlamlı yönlü sinyalleri (|skor| >= 25) ve 2bp ölü bant üstündeki gerçek hareketleri puanla
+        if (b == null || !fin(fpx) || !fin(p.px) || Math.abs(b) < 25) continue;
         const fwd = fpx / p.px - 1;
-        if (fwd === 0) continue;
+        if (Math.abs(fwd) < 0.0002) continue;
         outcomes.push({ t: p.t, h, id: p.id, b, hit: sgn(b) === sgn(fwd) ? 1 : 0, edge: sgn(b) * fwd * 1e4 });
       }
     }
@@ -1390,10 +1463,13 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     const spotSpec = SPOT_REF_MAP[m.spec.id];
     const spotObj = spotSpec ? spot?.[spotSpec.key] : null;
     const spotPx = fin(spotObj?.price) ? spotObj.price : null;
+    const spotClosed = Boolean(spotObj?.marketClosed);
+    const spotClosedLabel = spotClosed ? spotObj?.closedLabel || 'Piyasa Kapalı' : null;
     const spotSpreadBps = fin(a.px) && fin(spotPx) && spotPx > 0 ? round(((a.px - spotPx) / spotPx) * 1e4, 1) : null;
     const spotSpreadUsd = fin(a.px) && fin(spotPx) ? round(a.px - spotPx, 2) : null;
     const basisBps = fin(a.basisBps) ? a.basisBps : fin(a.premBps) ? a.premBps : 0;
-    const primEffBps = spotSpreadBps != null ? round(0.6 * basisBps + 0.4 * spotSpreadBps, 1) : round(basisBps, 1);
+    // CME/ICE kapalıysa bayat Cuma kapanış farkını etkin prime karıştırma; yalnızca canlı HL Oracle basis'i kullan
+    const primEffBps = !spotClosed && spotSpreadBps != null ? round(0.6 * basisBps + 0.4 * spotSpreadBps, 1) : round(basisBps, 1);
 
     const fundForce = round(100 * tanh(((a.fundApr ?? baseApr) - baseApr) / 0.16), 1) ?? 0;
     const primForce = round(100 * tanh((primEffBps ?? 0) / 10), 1) ?? 0;
@@ -1560,6 +1636,8 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       basisBps: round(basisBps, 1),
       spotRefLabel: spotSpec?.label || 'Oracle',
       spotRefPx: spotPx ?? a.oracle ?? null,
+      spotClosed,
+      spotClosedLabel,
       spotSpreadBps,
       spotSpreadUsd,
       primEffBps,
@@ -2092,7 +2170,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
   let obCache = { at: 0, payload: null };
   function orderbookSnapshot() {
     const now = Date.now();
-    if (obCache.payload && now - obCache.at < 800) return obCache.payload;
+    if (obCache.payload && now - obCache.at < 200) return obCache.payload;
     const markets = [];
     for (const id of BOOK_FOCUS_IDS) {
       const m = byId.get(id);
@@ -2491,6 +2569,9 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     const sp = byId.get('sp500')?.analysis;
     const gold = byId.get('gold')?.analysis;
     const btc = byId.get('btc')?.analysis;
+    const cmeClosed = Boolean(nq?.marketClosed);
+    const cmeClosedLabel = cmeClosed ? nq?.closedLabel || 'Cuma Kapanışı' : null;
+    const dxyClosed = Boolean(dxy?.marketClosed);
     const cmeSpreadBps = fin(nq?.price) && nq.price > 0 ? round(((px - nq.price) / nq.price) * 1e4, 1) : null;
     const cmeSpreadUsd = fin(nq?.price) ? round(px - nq.price, 2) : null;
     const dxyChg1d = fin(dxy?.price) && fin(dxy?.prevClose) && dxy.prevClose > 0 ? dxy.price / dxy.prevClose - 1 : null;
@@ -2498,7 +2579,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     // Makro rüzgar skoru (−100 Nasdaq karşıtı … +100 Nasdaq destekli)
     const macroParts = [];
     if (fin(sp?.bias?.[15]?.score)) macroParts.push(sp.bias[15].score * 0.55);
-    if (fin(dxyChg1d)) macroParts.push(clamp(-tanh(dxyChg1d / 0.004) * 55, -55, 55));
+    if (!dxyClosed && fin(dxyChg1d)) macroParts.push(clamp(-tanh(dxyChg1d / 0.004) * 55, -55, 55));
     if (fin(btc?.bias?.[15]?.score)) macroParts.push(btc.bias[15].score * 0.25);
     const macroScore = macroParts.length ? Math.round(clamp(macroParts.reduce((s, v) => s + v, 0) / Math.max(1, macroParts.length * 0.65), -100, 100)) : 0;
 
@@ -2509,7 +2590,9 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     const flow5 = a.w[5]?.flowEff != null ? clamp(a.w[5].flowEff * 250, -100, 100) : 0;
     const constScore5 = clamp((wRet5 != null ? tanh((wRet5 * 1e4) / 12) * 70 : 0) + (lead5Bps != null ? tanh(lead5Bps / 8) * 35 : 0), -100, 100);
     const constScore15 = clamp(wBias15 * 0.65 + (lead15Bps != null ? tanh(lead15Bps / 10) * 40 : 0), -100, 100);
-    const primDrag = cmeSpreadBps != null ? clamp(-tanh(cmeSpreadBps / 22) * 38, -38, 38) : 0;
+    // CME kapalıysa bayat Cuma farkı yerine canlı HL Oracle basis'ini kullan
+    const activeBasisBps = !cmeClosed && cmeSpreadBps != null ? cmeSpreadBps : a.basisBps ?? null;
+    const primDrag = activeBasisBps != null ? clamp(-tanh(activeBasisBps / 22) * 38, -38, 38) : 0;
     const crowdRev = fin(a.crowd) ? clamp(-a.crowd * 0.55, -55, 55) : 0;
     const vwapBias = clamp(tanh(vsVwapBps / 18) * 50, -50, 50);
 
@@ -2531,7 +2614,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       }
       const score = sw > 0 ? Math.round(clamp(swv / sw, -100, 100)) : 0;
       const agree = swa > 0 ? Math.abs(swv) / swa : 0;
-      const conf = Math.round(clamp(28 + agree * 64, 25, 94));
+      const conf = calibrateConf(score, agree, Math.min(1, sw), min === 60 ? 60 : 15);
 
       let verdict = 'YATAY / SIKIŞMA BEKLENİYOR';
       let tone = 'flat';
@@ -2560,6 +2643,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         title,
         score,
         conf,
+        agree: Math.round(agree * 100),
         verdict,
         tone,
         targetPx,
@@ -2606,12 +2690,13 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       ],
       atr5 * 1.7,
       (sc) => {
-        const cmeNote =
-          cmeSpreadBps != null && cmeSpreadBps >= 15
-            ? ` HL Perp CME'ye göre +${cmeSpreadBps}bp primli; ivme kesilirse makas kapanışı baskısı gelebilir.`
-            : cmeSpreadBps != null && cmeSpreadBps <= -15
-            ? ` HL Perp CME'ye göre ${cmeSpreadBps}bp iskontolu; spota doğru yukarı çekim potansiyeli var.`
-            : '';
+        const cmeNote = cmeClosed
+          ? ` CME kapalı (${cmeClosedLabel}); prim hesabında canlı HL Oracle baz alındı.`
+          : cmeSpreadBps != null && cmeSpreadBps >= 15
+          ? ` HL Perp CME'ye göre +${cmeSpreadBps}bp primli; ivme kesilirse makas kapanışı baskısı gelebilir.`
+          : cmeSpreadBps != null && cmeSpreadBps <= -15
+          ? ` HL Perp CME'ye göre ${cmeSpreadBps}bp iskontolu; spota doğru yukarı çekim potansiyeli var.`
+          : '';
         return `15dk rejim ${a.regime[15]?.label}, bileşen genişliği ${up15}↑/${down15}↓.${cmeNote}${sc >= 14 ? ' Alıcı taraf üstün.' : sc <= -14 ? ' Satıcı taraf üstün.' : ' Net kırılım için hacim bekleniyor.'}`;
       }
     );
@@ -2628,7 +2713,15 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       atr5 * 3.3,
       (sc) => {
         const vwapTxt = vsVwapBps >= 5 ? `VWAP üstü (+${vsVwapBps}bp)` : vsVwapBps <= -5 ? `VWAP altı (${vsVwapBps}bp)` : 'VWAP ekseninde';
-        const dxyTxt = dxyChg1d != null ? (dxyChg1d >= 0.002 ? 'DXY güçlü (endeks baskılı)' : dxyChg1d <= -0.002 ? 'DXY zayıf (endeks destekli)' : 'DXY yatay') : 'DXY nötr';
+        const dxyTxt = dxyClosed
+          ? 'DXY kapalı (Cuma kapanışı)'
+          : dxyChg1d != null
+          ? dxyChg1d >= 0.002
+            ? 'DXY güçlü (endeks baskılı)'
+            : dxyChg1d <= -0.002
+            ? 'DXY zayıf (endeks destekli)'
+            : 'DXY yatay'
+          : 'DXY nötr';
         return `Gün içi ${vwapTxt}, aralık konumu %${rangePosPct}; ${dxyTxt}. ${sc >= 14 ? 'Ana eğilim yukarı devam yönünde.' : sc <= -14 ? 'Kâr realizasyonu / aşağı çözülme riski önde.' : 'Gün içi bantta çift yönlü salınım olası.'}`;
       }
     );
@@ -2717,10 +2810,12 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       },
       macro: {
         cmePx: nq?.price ?? null,
+        cmeClosed,
+        cmeClosedLabel,
         cmeSpreadBps,
         cmeSpreadUsd,
         sp500: sp ? { px: sp.px, ret15: sp.w[15]?.ret, bias15: sp.bias?.[15]?.score } : null,
-        dxy: dxy ? { px: dxy.price, chg1d: dxyChg1d } : null,
+        dxy: dxy ? { px: dxy.price, chg1d: dxyChg1d, closed: dxyClosed, closedLabel: dxy.closedLabel || null } : null,
         gold: gold ? { px: gold.px, ret15: gold.w[15]?.ret, bias15: gold.bias?.[15]?.score } : null,
         btc: btc ? { px: btc.px, ret15: btc.w[15]?.ret, bias15: btc.bias?.[15]?.score } : null,
         macroScore,
@@ -2742,7 +2837,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
   }
 
   async function start() {
-    load();
+    await load();
     connect();
     await refreshCtxRest();
     tick();

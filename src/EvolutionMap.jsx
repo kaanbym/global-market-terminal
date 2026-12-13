@@ -842,7 +842,14 @@ export default function EvolutionMapView({ q = '' }) {
               {/* 2. Prim & Makas Etkileşimi + Canlı Simülatör */}
               <div className="evo-card">
                 <div className="evo-card-t">
-                  <span>Prim & Makas Etkileşimi (HL Perp ↔ {selE.spotRefLabel})</span>
+                  <span>
+                    Prim & Makas Etkileşimi (HL Perp ↔ {selE.spotRefLabel})
+                    {selE.spotClosed ? (
+                      <span className="rd-pill warn" style={{ marginLeft: 6, fontSize: 9.5 }} title="Vadeli/spot borsa şu an kapalı — etkin primde yalnızca canlı HL Oracle baz alındı">
+                        KAPALI · {selE.spotClosedLabel || 'Cuma Kapanışı'}
+                      </span>
+                    ) : null}
+                  </span>
                   <span className={`rd-pill ${selE.primEffBps >= 8 ? 'warn' : selE.primEffBps <= -8 ? 'up2' : 'flat'}`}>
                     Etkin Prim: {fmtBps(selE.primEffBps)} bps
                   </span>
@@ -861,7 +868,7 @@ export default function EvolutionMapView({ q = '' }) {
                       style={{ left: `${primGaugePct}%` }}
                       title={`Etkin Prim: ${fmtBps(selE.primEffBps)} bps`}
                     />
-                    {spotGaugePct != null ? (
+                    {!selE.spotClosed && spotGaugePct != null ? (
                       <span
                         className="evo-gauge-spot"
                         style={{ left: `${spotGaugePct}%` }}
@@ -879,8 +886,10 @@ export default function EvolutionMapView({ q = '' }) {
                     </b>
                   </div>
                   <div>
-                    <span className="dim">{selE.spotRefLabel} Fark</span>
-                    <b className={sgnCls(selE.spotSpreadBps)}>
+                    <span className="dim">
+                      {selE.spotRefLabel} {selE.spotClosed ? '(Kapalı · Cuma)' : 'Fark'}
+                    </span>
+                    <b className={selE.spotClosed ? 'dim' : sgnCls(selE.spotSpreadBps)}>
                       {fin(selE.spotSpreadBps) ? `${fmtBps(selE.spotSpreadBps)} bps` : '—'}
                       {fin(selE.spotSpreadUsd) ? ` (${selE.spotSpreadUsd >= 0 ? '+' : '-'}$${Math.abs(selE.spotSpreadUsd).toFixed(2)})` : ''}
                     </b>

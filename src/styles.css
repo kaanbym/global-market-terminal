@@ -3134,3 +3134,13 @@ tr.ob-wall-row.down td {
   flex-direction: column;
   gap: 4px;
 }
+
+.ob-row-flash-up td {
+  background: color-mix(in srgb, var(--up) 16%, transparent);
+}
+.ob-row-flash-down td {
+  background: color-mix(in srgb, var(--down) 14%, transparent);
+}
+.ob-row-flash-new td {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}

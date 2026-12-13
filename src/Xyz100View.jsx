@@ -335,9 +335,15 @@ export default function Xyz100View() {
           <small className={sgnCls(intraday.vsVwapBps, 2)}>({fmtBps(intraday.vsVwapBps)}bp)</small>
         </span>
         <span className="sep">·</span>
-        <span>
+        <span title={macro.cmeClosed ? 'CME şu an kapalı — Cuma kapanış fiyatı, prim hesabına katılmıyor' : 'Canlı CME NQ=F vadeli farkı'}>
           CME NQ1! <b>{fmtPx(macro.cmePx)}</b>{' '}
-          <small className={sgnCls(macro.cmeSpreadBps, 2)}>({fmtBps(macro.cmeSpreadBps)}bp)</small>
+          {macro.cmeClosed ? (
+            <span className="rd-pill warn" style={{ fontSize: 9, padding: '1px 5px', marginLeft: 2 }}>
+              KAPALI · {macro.cmeClosedLabel || 'Cuma'}
+            </span>
+          ) : (
+            <small className={sgnCls(macro.cmeSpreadBps, 2)}>({fmtBps(macro.cmeSpreadBps)}bp)</small>
+          )}
         </span>
         <span className="sep">·</span>
         <span>
@@ -374,7 +380,10 @@ export default function Xyz100View() {
             <div className="xyz-hcard-top">
               <span className="xyz-htitle">⏱ {h.title}</span>
               <span className={`rd-pill ${h.tone}`}>{h.verdict}</span>
-              <span className={`xyz-hscore ${sgnCls(h.score, 10)}`}>
+              <span
+                className={`xyz-hscore ${sgnCls(h.score, 10)}`}
+                title={`Kalibreli güven %${h.conf} (bileşen uyumu %${h.agree ?? h.conf} · gerçekleşen isabet ve sinyal gücüyle ölçekli)`}
+              >
                 {h.score > 0 ? `+${h.score}` : h.score} <small className="dim">· %{h.conf} güven</small>
               </span>
             </div>

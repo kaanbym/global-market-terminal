@@ -302,6 +302,15 @@ function TableRow({ spec, st, now, wideMode, expanded, onToggleExpand }) {
         <td className={`dex ${spec.dexLabel.toLowerCase()}`}>{spec.dexLabel}</td>
         <td className="name" title={m.tooltip}>
           {spec.name}
+          {m.q?.marketClosed ? (
+            <span
+              className="rd-pill warn"
+              style={{ marginLeft: 6, fontSize: 9, padding: '0 4px', verticalAlign: 'middle' }}
+              title={`${m.q.sourceLabel || spec.dexLabel} şu an kapalı (${m.q.closedLabel || 'Cuma Kapanışı'})`}
+            >
+              KAPALI · {m.q.closedLabel === 'Cuma Kapanışı' ? 'Cuma' : 'Kapalı'}
+            </span>
+          ) : null}
         </td>
         <td className={`sparkcell ${pctHeat}`}>
           <Sparkline points={m.sparks} live={m.mark} change={m.chg1d} area />

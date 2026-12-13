@@ -63,24 +63,45 @@ try {
   snapHistory = {};
 }
 
+const BOOT_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));
+let bootCtxByDex = {};
+let bootCandles15m = {};
+let bootFunding24h = {};
+let bootWarmAt = 0;
+
+async function hlPostRetry(body, timeout = 12_000) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const res = await fetch('https://api.hyperliquid.xyz/info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (res.status === 429 && attempt < 3) {
+      await BOOT_SLEEP(1400 * 2 ** attempt);
+      continue;
+    }
+    if (!res.ok) throw new Error(`HL ${body.type} HTTP ${res.status}`);
+    return res.json();
+  }
+}
+
 async function collectHlSnapshots() {
   const dexs = ['', 'xyz', 'io'];
   const now = Date.now();
   const cutoff = now - 5 * 3600_000;
   try {
-    const results = await Promise.all(
-      dexs.map(async (dex) => {
-        const res = await fetch('https://api.hyperliquid.xyz/info', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'metaAndAssetCtxs', dex }),
-          signal: AbortSignal.timeout(12_000),
-        });
-        if (!res.ok) return null;
-        const [meta, ctxs] = await res.json();
-        return { dex, meta, ctxs };
-      })
-    );
+    const results = [];
+    for (const dex of dexs) {
+      try {
+        const [meta, ctxs] = await hlPostRetry({ type: 'metaAndAssetCtxs', dex }, 12_000);
+        bootCtxByDex[dex] = [meta, ctxs];
+        results.push({ dex, meta, ctxs });
+      } catch {
+        results.push(null);
+      }
+      await BOOT_SLEEP(150);
+    }
 
     const ctxByCoin = new Map();
     for (const r of results) {
@@ -110,9 +131,63 @@ async function collectHlSnapshots() {
   }
 }
 
+let bootWarming = false;
+async function warmBootstrapBundle() {
+  if (bootWarming) return;
+  bootWarming = true;
+  try {
+    const now = Date.now();
+    // 15dk mumlar (Fiyatlar ekranı sparkline + 2G değişim + MT kolonları için, tarayıcı başına 0 ekstra HL isteği)
+    for (const t of TRACKED_HL) {
+      try {
+        const rows = await hlPostRetry({
+          type: 'candleSnapshot',
+          req: { coin: t.coin, interval: '15m', startTime: now - 180_000_000, endTime: now },
+        });
+        if (Array.isArray(rows) && rows.length) {
+          bootCandles15m[t.id] = rows.map((r) => ({ t: Number(r.t), c: Number(r.c) })).filter((x) => Number.isFinite(x.c));
+        }
+      } catch {
+        /* keep previous cache */
+      }
+      await BOOT_SLEEP(260);
+    }
+    // 24s funding geçmişi (Fiyatlar ekranı 1s/4s/24s funding farkları için)
+    const fStart = Date.now() - 24 * 3600_000;
+    for (const t of TRACKED_HL) {
+      try {
+        const hist = await hlPostRetry({ type: 'fundingHistory', coin: t.coin, startTime: fStart });
+        if (Array.isArray(hist) && hist.length) {
+          const sorted = hist.slice().sort((a, b) => a.time - b.time);
+          const r60 = Number(sorted[sorted.length - 1]?.fundingRate);
+          const r240 = Number(sorted[Math.max(0, sorted.length - 4)]?.fundingRate);
+          const rates = sorted.map((x) => Number(x.fundingRate)).filter(Number.isFinite);
+          const avg24h = rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : null;
+          bootFunding24h[t.id] = {
+            60: Number.isFinite(r60) ? r60 : null,
+            240: Number.isFinite(r240) ? r240 : null,
+            avg24h,
+          };
+        }
+      } catch {
+        /* keep previous cache */
+      }
+      await BOOT_SLEEP(260);
+    }
+    bootWarmAt = Date.now();
+  } finally {
+    bootWarming = false;
+  }
+}
+
 // Start background snapshot collector immediately + every 60s
 collectHlSnapshots();
 setInterval(collectHlSnapshots, 60_000);
+// Radar açılış mumlarıyla çakışmaması için 18 sn sonra bootstrap paketini bir kez doldur, sonra her 5 dk tazele
+setTimeout(() => {
+  warmBootstrapBundle().catch(() => {});
+  setInterval(() => warmBootstrapBundle().catch(() => {}), 5 * 60_000);
+}, 18_000);
 
 // Classic Spot & Futures cache (4s TTL)
 let spotCache = { at: 0, payload: null };
@@ -175,6 +250,14 @@ setInterval(() => {
   }
 }, 1000);
 
+function closedLabelFor(marketTimeMs) {
+  if (!marketTimeMs) return 'Piyasa Kapalı';
+  const d = new Date(marketTimeMs);
+  const dow = d.getUTCDay();
+  if (dow === 5 || dow === 6) return 'Cuma Kapanışı';
+  return 'Piyasa Kapalı';
+}
+
 async function fetchYahooChart(symbol) {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=15m&range=5d`;
   const res = await fetch(url, {
@@ -190,27 +273,44 @@ async function fetchYahooChart(symbol) {
   const ts = r.timestamp || [];
   const closes = r.indicators?.quote?.[0]?.close || [];
   const nowSec = Math.floor(Date.now() / 1000);
-  const t24 = nowSec - 86400;
-  const t48 = nowSec - 172800;
+  const lastValidTs = (() => {
+    for (let i = ts.length - 1; i >= 0; i -= 1) {
+      if (closes[i] != null && Number.isFinite(closes[i])) return ts[i];
+    }
+    return meta.regularMarketTime || nowSec;
+  })();
+  const refSec = Math.min(nowSec, lastValidTs);
+  const t24 = refSec - 86400;
+  const t48 = refSec - 172800;
 
   const spark = [];
   let base2d = null;
+  let prevDayBarClose = null;
+  const lastDayStr = new Date(lastValidTs * 1000).toISOString().slice(0, 10);
   for (let i = 0; i < ts.length; i += 1) {
     const c = closes[i];
     if (c == null || !Number.isFinite(c)) continue;
     if (ts[i] <= t48) base2d = c;
     if (ts[i] >= t24) spark.push(c);
+    if (new Date(ts[i] * 1000).toISOString().slice(0, 10) < lastDayStr) prevDayBarClose = c;
   }
 
   const price = meta.regularMarketPrice ?? (spark.length ? spark[spark.length - 1] : null);
-  const prevClose = meta.chartPreviousClose ?? meta.previousClose ?? null;
+  // chartPreviousClose 5 günlük aralığın başıdır; gerçek dünkü kapanış previousClose / önceki günün son barıdır
+  const prevClose = meta.previousClose ?? meta.regularMarketPreviousClose ?? prevDayBarClose ?? meta.chartPreviousClose ?? null;
   const vol = meta.regularMarketVolume ?? null;
+  const marketTime = meta.regularMarketTime ? meta.regularMarketTime * 1000 : lastValidTs ? lastValidTs * 1000 : null;
+  const ageMs = marketTime ? Date.now() - marketTime : Infinity;
+  const marketClosed = ageMs > 20 * 60_000;
   return {
     price,
     prevClose,
     base2d,
     spark,
     volumeUsd: vol && price ? vol * price : null,
+    marketTime,
+    marketClosed,
+    closedLabel: marketClosed ? closedLabelFor(marketTime) : null,
   };
 }
 
@@ -229,7 +329,8 @@ async function fetchSwissquoteXau() {
     if (!Array.isArray(prices) || prices.length === 0) return null;
     const best = prices.find((p) => p.spreadProfile === 'prime') || prices[0];
     if (typeof best?.bid === 'number' && typeof best?.ask === 'number') {
-      return (best.bid + best.ask) / 2;
+      const ts = Number(arr?.[0]?.ts);
+      return { price: (best.bid + best.ask) / 2, ts: Number.isFinite(ts) ? ts : null };
     }
     return null;
   } catch {
@@ -263,7 +364,7 @@ async function getClassicSpot() {
     fetchSwissquoteXau(),
   ]);
 
-  let spotXau = sqXau;
+  let spotXau = sqXau?.price ?? null;
   if (spotXau == null) spotXau = await fetchGoldApiXau();
 
   // Keep XAU/USD spot price accurate while deriving consistent prevClose/2D% without futures basis distortion
@@ -272,6 +373,8 @@ async function getClassicSpot() {
     const gcDailyPct = gc?.price && gc?.prevClose ? (gc.price - gc.prevClose) / gc.prevClose : null;
     const gc2dPct = gc?.price && gc?.base2d ? (gc.price - gc.base2d) / gc.base2d : null;
     const basis = gc?.price ? spotXau - gc.price : 0;
+    const xauTime = sqXau?.ts ?? gc?.marketTime ?? null;
+    const xauClosed = xauTime ? now - xauTime > 20 * 60_000 : Boolean(gc?.marketClosed);
     xauMarket = {
       price: spotXau,
       refPrice: gc?.price ?? spotXau,
@@ -279,6 +382,9 @@ async function getClassicSpot() {
       base2d: gc2dPct != null ? spotXau / (1 + gc2dPct) : null,
       spark: gc?.spark ? gc.spark.map((v) => v + basis) : [],
       volumeUsd: null,
+      marketTime: xauTime,
+      marketClosed: xauClosed,
+      closedLabel: xauClosed ? closedLabelFor(xauTime) : null,
       source: sqXau != null ? 'Swissquote Spot' : 'Gold-API Spot',
     };
   } else if (gc) {
@@ -304,8 +410,31 @@ async function getClassicSpot() {
 getClassicSpot().catch(() => {});
 setInterval(() => getClassicSpot().catch(() => {}), 15_000);
 
-// Short-lived cache for Hyperliquid REST proxy (prevents rate limiting across users)
+// Short-lived cache for Hyperliquid REST proxy (quantized keys + inflight dedupe prevents 429 across users)
 const hlProxyCache = new Map();
+const hlInflight = new Map();
+
+function normalizeHlCacheKey(rawBody) {
+  try {
+    const obj = JSON.parse(rawBody);
+    const bucket = (v) => (typeof v === 'number' ? Math.floor(v / 60_000) * 60_000 : v);
+    if (obj?.type === 'candleSnapshot' && obj.req) {
+      return JSON.stringify({
+        type: obj.type,
+        coin: obj.req.coin,
+        interval: obj.req.interval,
+        start: bucket(obj.req.startTime),
+        end: bucket(obj.req.endTime),
+      });
+    }
+    if (obj?.type === 'fundingHistory') {
+      return JSON.stringify({ type: obj.type, coin: obj.coin, start: bucket(obj.startTime) });
+    }
+    return JSON.stringify(obj);
+  } catch {
+    return rawBody;
+  }
+}
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -329,53 +458,115 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/health') {
+    const snap = radar.snapshot();
+    const oiReady = snap.markets.filter((m) => m.w?.[15]?.oi != null).length;
+    const histMin = snap.markets.reduce((mx, m) => Math.max(mx, m.histMin || 0), 0);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        ws: snap.ws,
+        uptimeSec: Math.round(process.uptime()),
+        markets: snap.markets.length,
+        oiReady,
+        histMin,
+        bootReady: bootWarmAt > 0,
+      })
+    );
+    return;
+  }
+
+  if (url.pathname === '/api/bootstrap') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        updatedAt: bootWarmAt || Date.now(),
+        ctxByDex: bootCtxByDex,
+        candles15m: bootCandles15m,
+        funding24h: bootFunding24h,
+      })
+    );
+    return;
+  }
+
   if (url.pathname === '/api/hl' && req.method === 'POST') {
     try {
       const rawBody = await readBody(req);
       const now = Date.now();
-      let reqType = '';
+      let parsed = null;
       try {
-        reqType = JSON.parse(rawBody)?.type || '';
+        parsed = JSON.parse(rawBody);
       } catch {}
+      const reqType = parsed?.type || '';
+      const cacheKey = normalizeHlCacheKey(rawBody);
+
+      // metaAndAssetCtxs zaten sunucuda taze tutuluyorsa doğrudan dön (0 HL isteği)
+      if (reqType === 'metaAndAssetCtxs' && bootCtxByDex[parsed.dex ?? '']) {
+        const cachedMeta = hlProxyCache.get(cacheKey);
+        if (!cachedMeta || now - cachedMeta.at >= 8_000) {
+          const text = JSON.stringify(bootCtxByDex[parsed.dex ?? '']);
+          hlProxyCache.set(cacheKey, { at: now, text });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(text);
+          return;
+        }
+      }
+
       const ttl =
         reqType === 'candleSnapshot' || reqType === 'fundingHistory' || reqType === 'perpDexs' || reqType === 'spotMetaAndAssetCtxs'
-          ? 45_000
+          ? 120_000
           : reqType === 'metaAndAssetCtxs'
-          ? 8_000
+          ? 10_000
           : 3_000;
-      const cached = hlProxyCache.get(rawBody);
+      const cached = hlProxyCache.get(cacheKey);
       if (cached && now - cached.at < ttl) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(cached.text);
         return;
       }
-      const upstream = await fetch('https://api.hyperliquid.xyz/info', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: rawBody,
-        signal: AbortSignal.timeout(15_000),
-      });
-      const text = await upstream.text();
-      if (upstream.ok) {
-        hlProxyCache.set(rawBody, { at: now, text });
-        if (hlProxyCache.size > 250) {
-          const oldest = hlProxyCache.keys().next().value;
-          hlProxyCache.delete(oldest);
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(text);
-        return;
+
+      let pending = hlInflight.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const upstream = await fetch('https://api.hyperliquid.xyz/info', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: rawBody,
+              signal: AbortSignal.timeout(15_000),
+            });
+            const text = await upstream.text();
+            if (upstream.ok) {
+              hlProxyCache.set(cacheKey, { at: Date.now(), text });
+              if (hlProxyCache.size > 300) {
+                const oldest = hlProxyCache.keys().next().value;
+                hlProxyCache.delete(oldest);
+              }
+              return { status: 200, text };
+            }
+            if (upstream.status === 429 && attempt < 2) {
+              await BOOT_SLEEP(900 * (attempt + 1));
+              continue;
+            }
+            return { status: upstream.status, text };
+          }
+          return { status: 429, text: '{"error":"rate_limited"}' };
+        })().finally(() => hlInflight.delete(cacheKey));
+        hlInflight.set(cacheKey, pending);
       }
-      if (upstream.status === 429 && cached) {
+
+      const out = await pending;
+      if (out.status === 429 && cached) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(cached.text);
         return;
       }
-      res.writeHead(upstream.status, {
+      res.writeHead(out.status, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
       });
-      res.end(text);
+      res.end(out.text);
     } catch (err) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: err.message }));

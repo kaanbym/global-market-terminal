@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { fmtPx, fmtPct, fmtCompact, fmtClock } from './format.js';
 import MarketLogo from './MarketLogo.jsx';
 
@@ -82,6 +82,226 @@ function useOrderbook() {
   return obState;
 }
 
+// ───────────────────────── Direkt Hyperliquid WS (0ms sunucu gecikmesi + seçilebilir adım) ─────────────────────────
+const HL_DIRECT_WS = 'wss://api.hyperliquid.xyz/ws';
+
+function fmtStepLabel(v) {
+  if (v >= 1) return String(Math.round(v));
+  return Number(v.toPrecision(2)).toString();
+}
+
+function buildStepOptions(refPx) {
+  const px = typeof refPx === 'number' && Number.isFinite(refPx) && refPx > 0 ? refPx : 1000;
+  const exp = Math.floor(Math.log10(px));
+  const base = 10 ** (exp - 4);
+  return [
+    { id: 's5', label: fmtStepLabel(base), nSigFigs: null, mantissa: null },
+    { id: 's5m2', label: fmtStepLabel(base * 2), nSigFigs: 5, mantissa: 2 },
+    { id: 's5m5', label: fmtStepLabel(base * 5), nSigFigs: 5, mantissa: 5 },
+    { id: 's4', label: fmtStepLabel(base * 10), nSigFigs: 4, mantissa: null },
+    { id: 's3', label: fmtStepLabel(base * 100), nSigFigs: 3, mantissa: null },
+  ];
+}
+
+function medianVal(arr) {
+  if (!arr.length) return 1;
+  const s = arr.slice().sort((a, b) => a - b);
+  const k = s.length >> 1;
+  return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2;
+}
+
+function zoneOfBps(bps) {
+  if (bps <= 10) return 'YAKIN';
+  if (bps <= 30) return 'ORTA';
+  return 'UZAK';
+}
+
+function useDirectHlBook(coin, stepSpec) {
+  const [liveBook, setLiveBook] = useState(null);
+  const [wsState, setWsState] = useState('connecting');
+  const [ticks, setTicks] = useState(0);
+  const [lastMsgAt, setLastMsgAt] = useState(0);
+  const prevUsdRef = useRef(new Map());
+  const wallSeenRef = useRef(new Map());
+
+  useEffect(() => {
+    if (!coin || !stepSpec || typeof WebSocket === 'undefined') {
+      setLiveBook(null);
+      return undefined;
+    }
+
+    let dead = false;
+    let ws = null;
+    let retryTimer = 0;
+    let pingTimer = 0;
+    let backoff = 800;
+
+    prevUsdRef.current = new Map();
+    wallSeenRef.current = new Map();
+    setLiveBook(null);
+    setTicks(0);
+
+    const sub = { type: 'l2Book', coin };
+    if (stepSpec.nSigFigs != null) sub.nSigFigs = stepSpec.nSigFigs;
+    if (stepSpec.mantissa != null) sub.mantissa = stepSpec.mantissa;
+
+    const connect = () => {
+      if (dead) return;
+      setWsState('connecting');
+      try {
+        ws = new WebSocket(HL_DIRECT_WS);
+      } catch {
+        setWsState('error');
+        return;
+      }
+
+      ws.onopen = () => {
+        if (dead) return;
+        backoff = 800;
+        setWsState('live');
+        try {
+          ws.send(JSON.stringify({ method: 'subscribe', subscription: sub }));
+        } catch {}
+        pingTimer = window.setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ method: 'ping' }));
+            } catch {}
+          }
+        }, 20_000);
+      };
+
+      ws.onmessage = (e) => {
+        if (dead) return;
+        let msg;
+        try {
+          msg = JSON.parse(e.data);
+        } catch {
+          return;
+        }
+        if (msg?.channel !== 'l2Book' || !msg.data?.levels) return;
+        const [rawB, rawA] = msg.data.levels;
+        if (!Array.isArray(rawB) || !Array.isArray(rawA) || !rawB.length || !rawA.length) return;
+
+        const now = Date.now();
+        const bb = Number(rawB[0].px);
+        const ba = Number(rawA[0].px);
+        if (!Number.isFinite(bb) || !Number.isFinite(ba) || bb <= 0 || ba <= 0) return;
+        const mid = (bb + ba) / 2;
+        const spreadBps = Math.round((((ba - bb) / mid) * 1e4) * 100) / 100;
+
+        const buildRaw = (arr, isBid) => {
+          let cum = 0;
+          const out = [];
+          for (const lv of arr) {
+            const px = Number(lv.px);
+            const sz = Number(lv.sz);
+            if (!Number.isFinite(px) || !Number.isFinite(sz) || px <= 0 || sz <= 0) continue;
+            const usd = Math.round(px * sz);
+            cum += usd;
+            const bps = Math.round((Math.abs(isBid ? mid - px : px - mid) / mid) * 1e4 * 10) / 10;
+            out.push({ px, sz, usd, cum: Math.round(cum), bps, n: Number(lv.n) || 1 });
+          }
+          return out;
+        };
+
+        const bidsRaw = buildRaw(rawB, true);
+        const asksRaw = buildRaw(rawA, false);
+        const allUsd = [...bidsRaw, ...asksRaw].map((l) => l.usd).filter((v) => v > 0);
+        const med = medianVal(allUsd) || 1;
+        const totUsd = allUsd.reduce((a, b) => a + b, 0) || 1;
+        const wallCut = Math.max(med * 2.3, totUsd * 0.065);
+
+        const nextPrev = new Map();
+        const activeWallKeys = new Set();
+
+        const decorate = (arr, side) =>
+          arr.map((l) => {
+            const key = `${side}:${l.px}`;
+            const oldUsd = prevUsdRef.current.get(key);
+            nextPrev.set(key, l.usd);
+            const flash =
+              oldUsd == null
+                ? prevUsdRef.current.size > 0
+                  ? 'new'
+                  : null
+                : l.usd > oldUsd * 1.03
+                ? 'up'
+                : l.usd < oldUsd * 0.97
+                ? 'down'
+                : null;
+            const isWall = l.usd >= wallCut;
+            let ageSec = 0;
+            if (isWall) {
+              activeWallKeys.add(key);
+              const seen = wallSeenRef.current.get(key);
+              if (seen) {
+                seen.lastAt = now;
+                ageSec = Math.max(0, Math.round((now - seen.firstAt) / 1000));
+              } else {
+                wallSeenRef.current.set(key, { firstAt: now, lastAt: now });
+              }
+            }
+            return {
+              ...l,
+              isWall,
+              mult: Math.round((l.usd / med) * 10) / 10,
+              zone: zoneOfBps(l.bps),
+              ageSec,
+              persistent: isWall && ageSec >= 20,
+              flash,
+            };
+          });
+
+        const bids = decorate(bidsRaw, 'B');
+        const asks = decorate(asksRaw, 'A');
+        prevUsdRef.current = nextPrev;
+        for (const [k, v] of wallSeenRef.current) {
+          if (!activeWallKeys.has(k) && now - v.lastAt > 8000) wallSeenRef.current.delete(k);
+        }
+
+        const spanBps = Math.round(Math.max(bids[bids.length - 1]?.bps || 0, asks[asks.length - 1]?.bps || 0) * 10) / 10;
+        const actualStep =
+          bids.length >= 2 ? Math.abs(bids[0].px - bids[1].px) : asks.length >= 2 ? Math.abs(asks[1].px - asks[0].px) : null;
+
+        setLiveBook({ bids, asks, mid, bb, ba, spreadBps, spanBps, actualStep, at: now });
+        setLastMsgAt(now);
+        setTicks((t) => t + 1);
+      };
+
+      ws.onclose = () => {
+        window.clearInterval(pingTimer);
+        if (dead) return;
+        setWsState('reconnecting');
+        retryTimer = window.setTimeout(connect, backoff);
+        backoff = Math.min(8000, backoff * 1.8);
+      };
+
+      ws.onerror = () => {
+        try {
+          ws?.close();
+        } catch {}
+      };
+    };
+
+    connect();
+
+    return () => {
+      dead = true;
+      window.clearTimeout(retryTimer);
+      window.clearInterval(pingTimer);
+      try {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ method: 'unsubscribe', subscription: sub }));
+        }
+        ws?.close();
+      } catch {}
+    };
+  }, [coin, stepSpec?.id]);
+
+  return { liveBook, wsState, ticks, lastMsgAt };
+}
+
 // ───────────────────────── yardımcılar ─────────────────────────
 const fin = (x) => typeof x === 'number' && Number.isFinite(x);
 const sgnCls = (x, eps = 0) => (!fin(x) ? 'dim' : x > eps ? 'up' : x < -eps ? 'down' : 'flat');
@@ -95,7 +315,7 @@ function fmtUsdS(x) {
 const TOP_CHIPS = ['xyz100', 'nvda', 'sp500', 'gold', 'aapl', 'msft', 'tsla'];
 
 // Kümülatif Derinlik Dağı & Kalın Duvar Radarı (SVG)
-function DepthChart({ bids, asks, mid, maxBps, support, resistance }) {
+function DepthChart({ bids, asks, mid, maxBps, support, resistance, stepLabel }) {
   const W = 620;
   const H = 192;
   const padL = 42;
@@ -136,7 +356,14 @@ function DepthChart({ bids, asks, mid, maxBps, support, resistance }) {
   const bidPath = buildStep(bids, xBid);
   const askPath = buildStep(asks, xAsk);
 
-  const ticks = span <= 15 ? [3, 6, 10] : span <= 40 ? [10, 20, 30] : [10, 30, 60];
+  const ticks =
+    span <= 15
+      ? [3, 6, 10]
+      : span <= 40
+      ? [10, 20, 30]
+      : span <= 120
+      ? [10, 30, 60]
+      : [Math.round(span * 0.25), Math.round(span * 0.5), Math.round(span * 0.75)];
   const pickWalls = (arr, xFn) => {
     const sorted = arr
       .filter((l) => l.isWall)
@@ -155,7 +382,9 @@ function DepthChart({ bids, asks, mid, maxBps, support, resistance }) {
   return (
     <div className="ob-depth-wrap">
       <div className="ob-depth-head">
-        <span>Kümülatif Derinlik & Duvar Haritası (±{span.toFixed(0)} bp)</span>
+        <span>
+          Kümülatif Derinlik & Duvar Haritası (±{span.toFixed(0)} bp{stepLabel ? ` · Adım ${stepLabel}` : ''})
+        </span>
         <span className="dim">
           Mid <b style={{ color: 'var(--text)' }}>{fmtPx(mid)}</b> · Maks kümülatif <b>{fmtCompact(maxCum)}</b>
         </span>
@@ -174,7 +403,7 @@ function DepthChart({ bids, asks, mid, maxBps, support, resistance }) {
           );
         })}
 
-        {/* Kademe aralık çizgileri (Yakın 10bp / Orta 30bp) */}
+        {/* Kademe aralık çizgileri */}
         {ticks
           .filter((t) => t < span * 0.96)
           .map((t) => {
@@ -194,7 +423,7 @@ function DepthChart({ bids, asks, mid, maxBps, support, resistance }) {
             );
           })}
 
-        {/* Hava boşluğu uyarısı (yakın destek veya direnç kırılgansa ince gölge) */}
+        {/* Hava boşluğu uyarısı */}
         {support?.vacuumNear ? (
           <rect
             x={xBid(Math.min(10, span))}
@@ -264,8 +493,14 @@ function DepthChart({ bids, asks, mid, maxBps, support, resistance }) {
 export default function OrderbookView({ q = '' }) {
   const { data, status } = useOrderbook();
   const [selectedId, setSelectedId] = useState('xyz100');
-  const [viewMode, setViewMode] = useState('merged'); // 'merged' | 'raw' | 'wide'
+  const [stepId, setStepId] = useState('s5'); // 's5' (1) | 's5m2' (2) | 's5m5' (5) | 's4' (10) | 's3' (100) | 'merged'
   const [showFusion, setShowFusion] = useState(true);
+  const [nowClock, setNowClock] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowClock(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, []);
 
   const list = useMemo(() => {
     if (!data?.markets) return [];
@@ -277,6 +512,14 @@ export default function OrderbookView({ q = '' }) {
     if (!data?.markets?.length) return null;
     return data.markets.find((m) => m.id === selectedId) || list[0] || data.markets[0];
   }, [data, selectedId, list]);
+
+  const stepOptions = useMemo(() => buildStepOptions(sel?.mid || sel?.px || 1000), [sel?.id, Math.floor(Math.log10(Math.max(1e-4, sel?.mid || sel?.px || 1000)))]);
+  const activeStepSpec = useMemo(() => stepOptions.find((o) => o.id === stepId) || null, [stepOptions, stepId]);
+
+  const { liveBook, wsState, ticks, lastMsgAt } = useDirectHlBook(
+    stepId === 'merged' ? null : sel?.coin,
+    stepId === 'merged' ? null : activeStepSpec
+  );
 
   if (!data || !sel) {
     return (
@@ -301,34 +544,62 @@ export default function OrderbookView({ q = '' }) {
     return out;
   };
 
-  const activeBids =
-    viewMode === 'raw'
-      ? sel.raw?.bids || []
-      : viewMode === 'wide'
-      ? sel.wide?.bids || sel.raw?.bids || []
-      : mergeSide(sel.raw?.bids, sel.wide?.bids, sel.raw?.bidSpanBps);
-  const activeAsks =
-    viewMode === 'raw'
-      ? sel.raw?.asks || []
-      : viewMode === 'wide'
-      ? sel.wide?.asks || sel.raw?.asks || []
-      : mergeSide(sel.raw?.asks, sel.wide?.asks, sel.raw?.askSpanBps);
-  const activeMaxBps =
-    viewMode === 'raw'
-      ? sel.raw?.spanBps || 10
-      : viewMode === 'wide'
-      ? sel.wide?.spanBps || sel.maxBps
-      : sel.maxBps;
+  const usingDirect = stepId !== 'merged' && liveBook != null;
+  const activeBids = usingDirect
+    ? liveBook.bids
+    : stepId === 'merged'
+    ? mergeSide(sel.raw?.bids, sel.wide?.bids, sel.raw?.bidSpanBps)
+    : stepId === 's4'
+    ? sel.wide?.bids || sel.raw?.bids || []
+    : sel.raw?.bids || [];
+  const activeAsks = usingDirect
+    ? liveBook.asks
+    : stepId === 'merged'
+    ? mergeSide(sel.raw?.asks, sel.wide?.asks, sel.raw?.askSpanBps)
+    : stepId === 's4'
+    ? sel.wide?.asks || sel.raw?.asks || []
+    : sel.raw?.asks || [];
+  const activeMid = usingDirect ? liveBook.mid : sel.mid;
+  const activeSpreadBps = usingDirect ? liveBook.spreadBps : sel.spreadBps;
+  const activeMaxBps = usingDirect
+    ? liveBook.spanBps || 10
+    : stepId === 'merged'
+    ? sel.maxBps
+    : stepId === 's4'
+    ? sel.wide?.spanBps || sel.maxBps
+    : sel.raw?.spanBps || 10;
+  const activeStepLabel =
+    stepId === 'merged'
+      ? 'Birleşik'
+      : liveBook?.actualStep
+      ? fmtStepLabel(liveBook.actualStep)
+      : activeStepSpec?.label || '—';
 
   const maxBidUsd = Math.max(1, ...activeBids.map((l) => l.usd));
   const maxAskUsd = Math.max(1, ...activeAsks.map((l) => l.usd));
+  const lastAgeSec = lastMsgAt ? Math.max(0, (nowClock - lastMsgAt) / 1000) : null;
 
   return (
     <div className="radar ob-screen">
       {/* Üst Kontrol Şeridi */}
       <div className="ob-bar">
-        <span className={`status ${status === 'live' ? 'live' : 'polling'}`}>
-          DEFTER {status === 'live' ? 'CANLI (WS)' : status.toUpperCase()}
+        <span
+          className={`status ${
+            stepId !== 'merged' ? (wsState === 'live' ? 'live' : 'polling') : status === 'live' ? 'live' : 'polling'
+          }`}
+          title={
+            stepId !== 'merged'
+              ? `Tarayıcı doğrudan Hyperliquid WS (${sel.coin}) l2Book akışına bağlı · Toplam ${ticks} canlı güncelleme`
+              : 'Sunucu çift çözünürlüklü birleşik defter yayını'
+          }
+        >
+          {stepId !== 'merged'
+            ? wsState === 'live'
+              ? `DİREKT WS${lastAgeSec != null ? ` · ${lastAgeSec < 10 ? lastAgeSec.toFixed(1) : Math.round(lastAgeSec)}s · #${ticks}` : ' CANLI'}`
+              : 'WS BAĞLANIYOR'
+            : status === 'live'
+            ? 'DEFTER CANLI (WS)'
+            : status.toUpperCase()}
         </span>
         <span className="sep">·</span>
 
@@ -353,16 +624,29 @@ export default function OrderbookView({ q = '' }) {
 
         <span className="rd-spacer" />
 
-        <div className="rd-fbtns" role="group" aria-label="Kademe çözünürlüğü">
-          {[
-            ['merged', 'Birleşik'],
-            ['raw', `Yakın (±${fin(sel.raw?.spanBps) ? Math.round(sel.raw.spanBps) : '—'}bp)`],
-            ['wide', `Geniş (±${fin(sel.wide?.spanBps) ? Math.round(sel.wide.spanBps) : '—'}bp)`],
-          ].map(([id, lbl]) => (
-            <button key={id} type="button" className={`rd-fbtn ${viewMode === id ? 'active' : ''}`} onClick={() => setViewMode(id)}>
-              {lbl}
+        <div className="rd-fbtns" role="group" aria-label="Kademe aralığı seç">
+          <span className="dim" style={{ fontSize: 10, padding: '0 4px', alignSelf: 'center' }}>
+            Kademe:
+          </span>
+          {stepOptions.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`rd-fbtn ${stepId === opt.id ? 'active' : ''}`}
+              onClick={() => setStepId(opt.id)}
+              title={`${sel.ticker} için ${opt.label} fiyat adımlı canlı Hyperliquid emir defteri`}
+            >
+              {opt.label}
             </button>
           ))}
+          <button
+            type="button"
+            className={`rd-fbtn ${stepId === 'merged' ? 'active' : ''}`}
+            onClick={() => setStepId('merged')}
+            title="Ham + Geniş kademeleri tek derinlikte birleştir"
+          >
+            Birleşik
+          </button>
         </div>
 
         <button
@@ -382,7 +666,7 @@ export default function OrderbookView({ q = '' }) {
           <div className="ob-pane-head">
             <span>MAJOR DEFTER ({list.length})</span>
             <span className="dim">
-              {new Date(data.now).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour12: false })} TRT
+              {new Date(nowClock).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour12: false })} TRT
             </span>
           </div>
           <div className="ob-scan-list">
@@ -415,7 +699,7 @@ export default function OrderbookView({ q = '' }) {
                       <b className="rd-tk">{m.ticker}</b>
                       {m.id === 'xyz100' || m.id === 'nvda' ? <span className="ob-star">★</span> : null}
                     </span>
-                    <span style={{ fontWeight: 700 }}>{fmtPx(m.px)}</span>
+                    <span style={{ fontWeight: 700 }}>{fmtPx(m.id === sel.id && usingDirect ? activeMid : m.px)}</span>
                     <span className={`ob-score ${sgnCls(m.bookScore, 10)}`}>
                       {m.bookScore > 0 ? `+${m.bookScore}` : m.bookScore}
                     </span>
@@ -447,17 +731,18 @@ export default function OrderbookView({ q = '' }) {
           <DepthChart
             bids={activeBids}
             asks={activeAsks}
-            mid={sel.mid}
+            mid={activeMid}
             maxBps={activeMaxBps}
             support={sel.support}
             resistance={sel.resistance}
+            stepLabel={activeStepLabel}
           />
 
           <div className="ob-ladders">
             {/* Alış (Destek) Kademeleri */}
             <div className="ob-ladder-col">
               <div className="ob-lad-head up">
-                <span>ALIŞ KADEMELERİ (DESTEK)</span>
+                <span>ALIŞ KADEMELERİ · ADIM {activeStepLabel}</span>
                 <span>Toplam {fmtCompact(activeBids[activeBids.length - 1]?.cum || 0)}</span>
               </div>
               <div className="ob-lad-scroll">
@@ -473,7 +758,10 @@ export default function OrderbookView({ q = '' }) {
                   </thead>
                   <tbody>
                     {activeBids.slice(0, 22).map((l, idx) => (
-                      <tr key={`b-${l.px}-${idx}`} className={l.isWall ? 'ob-wall-row up' : ''}>
+                      <tr
+                        key={`b-${l.px}-${idx}`}
+                        className={`${l.isWall ? 'ob-wall-row up' : ''} ${l.flash ? `ob-row-flash-${l.flash}` : ''}`}
+                      >
                         <td className="num dim">-{l.bps.toFixed(1)}bp</td>
                         <td className="num up" style={{ fontWeight: l.isWall ? 800 : 600 }}>
                           {fmtPx(l.px)}
@@ -504,7 +792,7 @@ export default function OrderbookView({ q = '' }) {
             {/* Satış (Direnç) Kademeleri */}
             <div className="ob-ladder-col">
               <div className="ob-lad-head down">
-                <span>SATIŞ KADEMELERİ (DİRENÇ)</span>
+                <span>SATIŞ KADEMELERİ · ADIM {activeStepLabel}</span>
                 <span>Toplam {fmtCompact(activeAsks[activeAsks.length - 1]?.cum || 0)}</span>
               </div>
               <div className="ob-lad-scroll">
@@ -520,7 +808,10 @@ export default function OrderbookView({ q = '' }) {
                   </thead>
                   <tbody>
                     {activeAsks.slice(0, 22).map((l, idx) => (
-                      <tr key={`a-${l.px}-${idx}`} className={l.isWall ? 'ob-wall-row down' : ''}>
+                      <tr
+                        key={`a-${l.px}-${idx}`}
+                        className={`${l.isWall ? 'ob-wall-row down' : ''} ${l.flash ? `ob-row-flash-${l.flash}` : ''}`}
+                      >
                         <td className="num dim">+{l.bps.toFixed(1)}bp</td>
                         <td className="num down" style={{ fontWeight: l.isWall ? 800 : 600 }}>
                           {fmtPx(l.px)}
@@ -560,8 +851,8 @@ export default function OrderbookView({ q = '' }) {
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <b style={{ fontSize: 14, color: 'var(--ticker)' }}>{sel.ticker}</b>
-                    <span style={{ fontWeight: 700 }}>{fmtPx(sel.px)}</span>
-                    <span className="dim">Spread {sel.spreadBps}bp</span>
+                    <span style={{ fontWeight: 700 }}>{fmtPx(usingDirect ? activeMid : sel.px)}</span>
+                    <span className="dim">Spread {activeSpreadBps}bp</span>
                   </div>
                   <div className="dim" style={{ fontSize: 10 }}>
                     {sel.name} · Mikrokayma <b className={sgnCls(sel.microBps, 0.1)}>{fmtBps(sel.microBps, 2)} bp</b> · Skor{' '}
