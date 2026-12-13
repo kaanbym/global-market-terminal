@@ -526,11 +526,11 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       lastMsgAt = Date.now();
       for (const m of byId.values()) {
         m.tradeStart = Math.max(m.tradeStart, 0);
-        for (const type of ['activeAssetCtx', 'trades', 'l2Book']) {
-          sock.send(JSON.stringify({ method: 'subscribe', subscription: { type, coin: m.spec.coin } }));
-        }
+        sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'activeAssetCtx', coin: m.spec.coin } }));
+        sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin: m.spec.coin } }));
+        sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin, fast: true } }));
         if (BOOK_FOCUS_SET.has(m.spec.id)) {
-          sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin, nSigFigs: 4 } }));
+          sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin, nSigFigs: 4, fast: true } }));
         }
       }
       log.log('[radar] Hyperliquid WS bağlı (çift kademeli emir defteri aktif)');

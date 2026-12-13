@@ -141,7 +141,7 @@ function useDirectHlBook(coin, stepSpec) {
     setLiveBook(null);
     setTicks(0);
 
-    const sub = { type: 'l2Book', coin };
+    const sub = { type: 'l2Book', coin, fast: true };
     if (stepSpec.nSigFigs != null) sub.nSigFigs = stepSpec.nSigFigs;
     if (stepSpec.mantissa != null) sub.mantissa = stepSpec.mantissa;
 
