@@ -315,8 +315,18 @@ const server = http.createServer(async (req, res) => {
     try {
       const rawBody = await readBody(req);
       const now = Date.now();
+      let reqType = '';
+      try {
+        reqType = JSON.parse(rawBody)?.type || '';
+      } catch {}
+      const ttl =
+        reqType === 'candleSnapshot' || reqType === 'fundingHistory' || reqType === 'perpDexs' || reqType === 'spotMetaAndAssetCtxs'
+          ? 45_000
+          : reqType === 'metaAndAssetCtxs'
+          ? 8_000
+          : 3_000;
       const cached = hlProxyCache.get(rawBody);
-      if (cached && now - cached.at < 2000) {
+      if (cached && now - cached.at < ttl) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(cached.text);
         return;
@@ -330,10 +340,18 @@ const server = http.createServer(async (req, res) => {
       const text = await upstream.text();
       if (upstream.ok) {
         hlProxyCache.set(rawBody, { at: now, text });
-        if (hlProxyCache.size > 150) {
+        if (hlProxyCache.size > 250) {
           const oldest = hlProxyCache.keys().next().value;
           hlProxyCache.delete(oldest);
         }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(text);
+        return;
+      }
+      if (upstream.status === 429 && cached) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(cached.text);
+        return;
       }
       res.writeHead(upstream.status, {
         'Content-Type': 'application/json; charset=utf-8',

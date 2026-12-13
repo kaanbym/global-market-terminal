@@ -519,9 +519,15 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     }
   }, 30_000);
 
-  // ── REST: ctx yedeği, mum ısıtması, funding geçmişi ──
+  // ── REST: ctx yedeği (yalnızca WS sessiz veya eksik piyasa varsa çağrılır) ──
   async function refreshCtxRest() {
+    const now = Date.now();
     for (const dex of ['', 'xyz', 'io']) {
+      const needs = [...byId.values()].some((m) => {
+        const mDex = m.spec.coin.includes(':') ? m.spec.coin.split(':')[0] : '';
+        return mDex === dex && (!m.ctx || now - m.ctxAt > 35_000);
+      });
+      if (!needs) continue;
       try {
         const [meta, ctxs] = await hlInfo({ type: 'metaAndAssetCtxs', dex });
         meta?.universe?.forEach((u, i) => {
@@ -1980,8 +1986,6 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       },
       raw,
       wide,
-      mergedBids: merged.bids,
-      mergedAsks: merged.asks,
       updatedAt: primary.at,
     };
   }

@@ -288,18 +288,31 @@ export default function OrderbookView({ q = '' }) {
     );
   }
 
+  const mergeSide = (rArr, wArr, rawSpan) => {
+    if (!rArr?.length) return wArr || [];
+    if (!wArr?.length) return rArr;
+    const out = rArr.slice();
+    let cum = out[out.length - 1]?.cum || 0;
+    for (const l of wArr) {
+      if (l.bps <= (rawSpan || 0) + 0.4) continue;
+      cum += l.usd;
+      out.push({ ...l, cum: Math.round(cum) });
+    }
+    return out;
+  };
+
   const activeBids =
     viewMode === 'raw'
       ? sel.raw?.bids || []
       : viewMode === 'wide'
       ? sel.wide?.bids || sel.raw?.bids || []
-      : sel.mergedBids || [];
+      : mergeSide(sel.raw?.bids, sel.wide?.bids, sel.raw?.bidSpanBps);
   const activeAsks =
     viewMode === 'raw'
       ? sel.raw?.asks || []
       : viewMode === 'wide'
       ? sel.wide?.asks || sel.raw?.asks || []
-      : sel.mergedAsks || [];
+      : mergeSide(sel.raw?.asks, sel.wide?.asks, sel.raw?.askSpanBps);
   const activeMaxBps =
     viewMode === 'raw'
       ? sel.raw?.spanBps || 10
