@@ -1290,8 +1290,23 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
   }
 
   // ── döngüler ──
+  let lastTickAt = 0;
+  let warmingCandles = false;
   function tick() {
     const now = Date.now();
+    if (lastTickAt && now - lastTickAt > 90_000 && !warmingCandles) {
+      warmingCandles = true;
+      log.log('[radar] uyku sonrası toparlanma — mum geçmişi tazeleniyor');
+      warmCandles()
+        .then(() => {
+          for (const m of byId.values()) m.sig = null;
+        })
+        .catch(() => {})
+        .finally(() => {
+          warmingCandles = false;
+        });
+    }
+    lastTickAt = now;
     for (const m of byId.values()) {
       if (!m.ctx || now - m.ctxAt > 300_000) continue;
       const c = m.ctx;
