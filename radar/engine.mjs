@@ -398,57 +398,82 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     const asks = parseSideLevels(rawAsks, mid, false);
     if (!bids.length || !asks.length) return;
 
-    const bidSpan = bids[bids.length - 1].bps || 0.1;
-    const askSpan = asks[asks.length - 1].bps || 0.1;
-    const spanBps = round(Math.max(0.1, (bidSpan + askSpan) / 2), 2);
-    const bbSz = bids[0].sz || 0;
-    const baSz = asks[0].sz || 0;
-    const microPx = bbSz + baSz > 0 ? (bb * baSz + ba * bbSz) / (bbSz + baSz) : mid;
-    const microBps = round(((microPx - mid) / mid) * 1e4, 2);
+    const bidStep = bids.length >= 2 ? Math.abs(bids[0].px - bids[1].px) : 0;
+    const askStep = asks.length >= 2 ? Math.abs(asks[1].px - asks[0].px) : 0;
+    const stepPx = bidStep > 0 && askStep > 0 ? Math.min(bidStep, askStep) : bidStep || askStep || mid * 0.0001;
+    const stepBps = round((stepPx / mid) * 1e4, 3);
 
-    const parsed = {
-      mid,
-      bb,
-      ba,
-      spreadBps: round(((ba - bb) / mid) * 1e4, 2),
-      microBps,
-      spanBps,
-      bidSpanBps: round(bidSpan, 1),
-      askSpanBps: round(askSpan, 1),
-      bids,
-      asks,
-      at: now,
+    const makeBookObj = (bArr, aArr) => {
+      const bSpan = bArr[bArr.length - 1]?.bps || 0.1;
+      const aSpan = aArr[aArr.length - 1]?.bps || 0.1;
+      const sBps = round(Math.max(0.1, (bSpan + aSpan) / 2), 2);
+      const b0 = bArr[0];
+      const a0 = aArr[0];
+      const mPx = b0 && a0 && b0.sz + a0.sz > 0 ? (b0.px * a0.sz + a0.px * b0.sz) / (b0.sz + a0.sz) : mid;
+      return {
+        mid,
+        bb: b0?.px ?? bb,
+        ba: a0?.px ?? ba,
+        spreadBps: round((((a0?.px ?? ba) - (b0?.px ?? bb)) / mid) * 1e4, 2),
+        microBps: round(((mPx - mid) / mid) * 1e4, 2),
+        spanBps: sBps,
+        stepBps,
+        bidSpanBps: round(bSpan, 1),
+        askSpanBps: round(aSpan, 1),
+        bids: bArr,
+        asks: aArr,
+        at: now,
+      };
     };
 
-    // Ham (yakın) vs Geniş (nSigFigs:4) defteri kendiliğinden ayırt et
+    const mergeFastOverlay = (prevBook, freshBids, freshAsks) => {
+      if (!prevBook || freshBids.length >= 15 || prevBook.bids.length <= freshBids.length) {
+        return makeBookObj(freshBids, freshAsks);
+      }
+      const stitch = (fresh, prev, isBid) => {
+        const lastPx = fresh[fresh.length - 1].px;
+        const tail = prev.filter((l) => (isBid ? l.px < lastPx : l.px > lastPx));
+        let cum = 0;
+        const out = [];
+        for (const l of [...fresh, ...tail]) {
+          cum += l.usd;
+          const bps = isBid ? ((mid - l.px) / mid) * 1e4 : ((l.px - mid) / mid) * 1e4;
+          out.push({ ...l, cum: Math.round(cum), bps: round(Math.max(0, bps), 2) });
+        }
+        return out.slice(0, 20);
+      };
+      return makeBookObj(stitch(freshBids, prevBook.bids, true), stitch(freshAsks, prevBook.asks, false));
+    };
+
+    // Ham (yakın) vs Geniş (nSigFigs:4) defteri adım büyüklüğüne (stepBps) göre ayırt et
     let isWide = false;
     if (BOOK_FOCUS_SET.has(m.spec.id)) {
       if (!m.bookRaw && !m.bookWide) {
-        m.bookRaw = parsed;
+        m.bookRaw = makeBookObj(bids, asks);
       } else if (m.bookRaw && !m.bookWide) {
-        if (spanBps > m.bookRaw.spanBps * 1.8) {
-          m.bookWide = parsed;
+        if (stepBps > (m.bookRaw.stepBps || 0.01) * 1.8) {
+          m.bookWide = makeBookObj(bids, asks);
           isWide = true;
-        } else if (spanBps < m.bookRaw.spanBps / 1.8) {
+        } else if (stepBps < (m.bookRaw.stepBps || 0.01) / 1.8) {
           m.bookWide = m.bookRaw;
-          m.bookRaw = parsed;
+          m.bookRaw = makeBookObj(bids, asks);
         } else {
-          m.bookRaw = parsed;
+          m.bookRaw = mergeFastOverlay(m.bookRaw, bids, asks);
         }
       } else if (!m.bookRaw && m.bookWide) {
-        m.bookRaw = parsed;
+        m.bookRaw = makeBookObj(bids, asks);
       } else {
-        const dRaw = Math.abs(Math.log(spanBps / Math.max(0.1, m.bookRaw.spanBps)));
-        const dWide = Math.abs(Math.log(spanBps / Math.max(0.1, m.bookWide.spanBps)));
+        const dRaw = Math.abs(Math.log(Math.max(0.001, stepBps) / Math.max(0.001, m.bookRaw.stepBps || 0.01)));
+        const dWide = Math.abs(Math.log(Math.max(0.001, stepBps) / Math.max(0.001, m.bookWide.stepBps || 0.01)));
         if (dWide < dRaw) {
-          m.bookWide = parsed;
+          m.bookWide = mergeFastOverlay(m.bookWide, bids, asks);
           isWide = true;
         } else {
-          m.bookRaw = parsed;
+          m.bookRaw = mergeFastOverlay(m.bookRaw, bids, asks);
         }
       }
     } else {
-      m.bookRaw = parsed;
+      m.bookRaw = mergeFastOverlay(m.bookRaw, bids, asks);
     }
 
     // Duvar kalıcılığı (wall persistence): kalın emirler ne zamandır yerinde?
@@ -528,9 +553,12 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
         m.tradeStart = Math.max(m.tradeStart, 0);
         sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'activeAssetCtx', coin: m.spec.coin } }));
         sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin: m.spec.coin } }));
-        sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin, fast: true } }));
+        // Tam 20 kademe derinlik (fast:false)
+        sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin } }));
         if (BOOK_FOCUS_SET.has(m.spec.id)) {
-          sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin, nSigFigs: 4, fast: true } }));
+          // 500ms canlı üst-5 güncelleme + geniş 20 kademe (nSigFigs:4)
+          sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin, fast: true } }));
+          sock.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: m.spec.coin, nSigFigs: 4 } }));
         }
       }
       log.log('[radar] Hyperliquid WS bağlı (çift kademeli emir defteri aktif)');

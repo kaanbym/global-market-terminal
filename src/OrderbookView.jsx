@@ -116,13 +116,22 @@ function zoneOfBps(bps) {
   return 'UZAK';
 }
 
-function useDirectHlBook(coin, stepSpec) {
+function fmtSz(sz) {
+  if (!Number.isFinite(sz)) return '—';
+  if (sz >= 1000) return sz.toLocaleString('en-US', { maximumFractionDigits: 1 });
+  if (sz >= 10) return sz.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  return sz.toLocaleString('en-US', { maximumFractionDigits: 4 });
+}
+
+function useDirectHlBook(coin, stepSpec, fallbackMid) {
   const [liveBook, setLiveBook] = useState(null);
   const [wsState, setWsState] = useState('connecting');
   const [ticks, setTicks] = useState(0);
   const [lastMsgAt, setLastMsgAt] = useState(0);
   const prevUsdRef = useRef(new Map());
   const wallSeenRef = useRef(new Map());
+  const full20Ref = useRef({ bids: [], asks: [] });
+  const bboRef = useRef(null);
 
   useEffect(() => {
     if (!coin || !stepSpec || typeof WebSocket === 'undefined') {
@@ -134,16 +143,157 @@ function useDirectHlBook(coin, stepSpec) {
     let ws = null;
     let retryTimer = 0;
     let pingTimer = 0;
+    let tailTimer = 0;
     let backoff = 800;
 
     prevUsdRef.current = new Map();
     wallSeenRef.current = new Map();
+    full20Ref.current = { bids: [], asks: [] };
+    bboRef.current = null;
     setLiveBook(null);
     setTicks(0);
 
-    const sub = { type: 'l2Book', coin, fast: true };
-    if (stepSpec.nSigFigs != null) sub.nSigFigs = stepSpec.nSigFigs;
-    if (stepSpec.mantissa != null) sub.mantissa = stepSpec.mantissa;
+    const subFull = { type: 'l2Book', coin, fast: false };
+    const subFast = { type: 'l2Book', coin, fast: true };
+    const subBbo = { type: 'bbo', coin };
+    if (stepSpec.nSigFigs != null) {
+      subFull.nSigFigs = stepSpec.nSigFigs;
+      subFast.nSigFigs = stepSpec.nSigFigs;
+    }
+    if (stepSpec.mantissa != null) {
+      subFull.mantissa = stepSpec.mantissa;
+      subFast.mantissa = stepSpec.mantissa;
+    }
+
+    const rebuildBook = (rawB, rawA, isFastPacket) => {
+      if (!Array.isArray(rawB) || !Array.isArray(rawA) || !rawB.length || !rawA.length) return;
+      const now = Date.now();
+      const parseRaw = (arr) =>
+        arr
+          .map((lv) => ({ px: Number(lv.px), sz: Number(lv.sz), n: Number(lv.n) || 1 }))
+          .filter((l) => Number.isFinite(l.px) && Number.isFinite(l.sz) && l.px > 0 && l.sz > 0);
+
+      const inB = parseRaw(rawB);
+      const inA = parseRaw(rawA);
+      if (!inB.length || !inA.length) return;
+
+      let mergedB = inB;
+      let mergedA = inA;
+      if (!isFastPacket || inB.length >= 15) {
+        full20Ref.current = { bids: inB, asks: inA };
+      } else if (full20Ref.current.bids.length > inB.length) {
+        const lastBPx = inB[inB.length - 1].px;
+        const lastAPx = inA[inA.length - 1].px;
+        mergedB = [...inB, ...full20Ref.current.bids.filter((l) => l.px < lastBPx)].slice(0, 20);
+        mergedA = [...inA, ...full20Ref.current.asks.filter((l) => l.px > lastAPx)].slice(0, 20);
+      }
+
+      // Gerçek yuvarlanmamış fiyat & spread (100'lük adımda 26,450 sahte mid üretme!)
+      const bbo = bboRef.current;
+      const bb = bbo?.bb ?? (stepSpec.nSigFigs == null ? mergedB[0].px : fallbackMid || (mergedB[0].px + mergedA[0].px) / 2);
+      const ba = bbo?.ba ?? (stepSpec.nSigFigs == null ? mergedA[0].px : fallbackMid || (mergedB[0].px + mergedA[0].px) / 2);
+      const trueMid = bbo ? (bbo.bb + bbo.ba) / 2 : stepSpec.nSigFigs == null ? (mergedB[0].px + mergedA[0].px) / 2 : fallbackMid || (mergedB[0].px + mergedA[0].px) / 2;
+      const spreadUsd = bbo ? bbo.ba - bbo.bb : stepSpec.nSigFigs == null ? mergedA[0].px - mergedB[0].px : null;
+      const spreadBps = spreadUsd != null && trueMid > 0 ? Math.round((spreadUsd / trueMid) * 1e4 * 100) / 100 : null;
+
+      const buildSide = (arr, isBid) => {
+        let cum = 0;
+        let cumSz = 0;
+        return arr.map((lv) => {
+          const usd = Math.round(lv.px * lv.sz);
+          cum += usd;
+          cumSz += lv.sz;
+          const bps = Math.round((Math.max(0, isBid ? trueMid - lv.px : lv.px - trueMid) / trueMid) * 1e4 * 10) / 10;
+          return { px: lv.px, sz: lv.sz, cumSz, usd, cum: Math.round(cum), bps, n: lv.n };
+        });
+      };
+
+      const bidsRaw = buildSide(mergedB, true);
+      const asksRaw = buildSide(mergedA, false);
+      const allUsd = [...bidsRaw, ...asksRaw].map((l) => l.usd).filter((v) => v > 0);
+      const med = medianVal(allUsd) || 1;
+      const totUsd = allUsd.reduce((a, b) => a + b, 0) || 1;
+      const wallCut = Math.max(med * 2.3, totUsd * 0.065);
+
+      const nextPrev = new Map();
+      const activeWallKeys = new Set();
+
+      const decorate = (arr, side) =>
+        arr.map((l) => {
+          const key = `${side}:${l.px}`;
+          const oldUsd = prevUsdRef.current.get(key);
+          nextPrev.set(key, l.usd);
+          const flash =
+            oldUsd == null
+              ? prevUsdRef.current.size > 0
+                ? 'new'
+                : null
+              : l.usd > oldUsd * 1.02
+              ? 'up'
+              : l.usd < oldUsd * 0.98
+              ? 'down'
+              : null;
+          const isWall = l.usd >= wallCut;
+          let ageSec = 0;
+          if (isWall) {
+            activeWallKeys.add(key);
+            const seen = wallSeenRef.current.get(key);
+            if (seen) {
+              seen.lastAt = now;
+              ageSec = Math.max(0, Math.round((now - seen.firstAt) / 1000));
+            } else {
+              wallSeenRef.current.set(key, { firstAt: now, lastAt: now });
+            }
+          }
+          return {
+            ...l,
+            isWall,
+            mult: Math.round((l.usd / med) * 10) / 10,
+            zone: zoneOfBps(l.bps),
+            ageSec,
+            persistent: isWall && ageSec >= 20,
+            flash,
+          };
+        });
+
+      const bids = decorate(bidsRaw, 'B');
+      const asks = decorate(asksRaw, 'A');
+      prevUsdRef.current = nextPrev;
+      for (const [k, v] of wallSeenRef.current) {
+        if (!activeWallKeys.has(k) && now - v.lastAt > 8000) wallSeenRef.current.delete(k);
+      }
+
+      const spanBps = Math.round(Math.max(bids[bids.length - 1]?.bps || 0, asks[asks.length - 1]?.bps || 0) * 10) / 10;
+      const actualStep =
+        bids.length >= 2 ? Math.abs(bids[0].px - bids[1].px) : asks.length >= 2 ? Math.abs(asks[1].px - asks[0].px) : null;
+
+      setLiveBook({ bids, asks, mid: trueMid, bb, ba, spreadUsd, spreadBps, spanBps, actualStep, at: now });
+      setLastMsgAt(now);
+      setTicks((t) => t + 1);
+    };
+
+    // 6–20. derin kademeleri de 4 sn'de bir taze tut (üst 5 kademe zaten 500ms WS'den akar)
+    const refreshDeepTail = async () => {
+      if (dead) return;
+      try {
+        const body = { type: 'l2Book', coin };
+        if (stepSpec.nSigFigs != null) body.nSigFigs = stepSpec.nSigFigs;
+        if (stepSpec.mantissa != null) body.mantissa = stepSpec.mantissa;
+        const r = await fetch('https://api.hyperliquid.xyz/info', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!r.ok || dead) return;
+        const j = await r.json();
+        if (Array.isArray(j?.levels?.[0]) && Array.isArray(j?.levels?.[1])) {
+          rebuildBook(j.levels[0], j.levels[1], false);
+        }
+      } catch {
+        /* ignore transient tail poll */
+      }
+    };
 
     const connect = () => {
       if (dead) return;
@@ -160,7 +310,9 @@ function useDirectHlBook(coin, stepSpec) {
         backoff = 800;
         setWsState('live');
         try {
-          ws.send(JSON.stringify({ method: 'subscribe', subscription: sub }));
+          ws.send(JSON.stringify({ method: 'subscribe', subscription: subBbo }));
+          ws.send(JSON.stringify({ method: 'subscribe', subscription: subFull }));
+          ws.send(JSON.stringify({ method: 'subscribe', subscription: subFast }));
         } catch {}
         pingTimer = window.setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
@@ -179,94 +331,17 @@ function useDirectHlBook(coin, stepSpec) {
         } catch {
           return;
         }
+        if (msg?.channel === 'bbo' && Array.isArray(msg.data?.bbo)) {
+          const b0 = Number(msg.data.bbo[0]?.px);
+          const a0 = Number(msg.data.bbo[1]?.px);
+          if (Number.isFinite(b0) && Number.isFinite(a0) && b0 > 0 && a0 > 0) {
+            bboRef.current = { bb: b0, ba: a0 };
+          }
+          return;
+        }
         if (msg?.channel !== 'l2Book' || !msg.data?.levels) return;
         const [rawB, rawA] = msg.data.levels;
-        if (!Array.isArray(rawB) || !Array.isArray(rawA) || !rawB.length || !rawA.length) return;
-
-        const now = Date.now();
-        const bb = Number(rawB[0].px);
-        const ba = Number(rawA[0].px);
-        if (!Number.isFinite(bb) || !Number.isFinite(ba) || bb <= 0 || ba <= 0) return;
-        const mid = (bb + ba) / 2;
-        const spreadBps = Math.round((((ba - bb) / mid) * 1e4) * 100) / 100;
-
-        const buildRaw = (arr, isBid) => {
-          let cum = 0;
-          const out = [];
-          for (const lv of arr) {
-            const px = Number(lv.px);
-            const sz = Number(lv.sz);
-            if (!Number.isFinite(px) || !Number.isFinite(sz) || px <= 0 || sz <= 0) continue;
-            const usd = Math.round(px * sz);
-            cum += usd;
-            const bps = Math.round((Math.abs(isBid ? mid - px : px - mid) / mid) * 1e4 * 10) / 10;
-            out.push({ px, sz, usd, cum: Math.round(cum), bps, n: Number(lv.n) || 1 });
-          }
-          return out;
-        };
-
-        const bidsRaw = buildRaw(rawB, true);
-        const asksRaw = buildRaw(rawA, false);
-        const allUsd = [...bidsRaw, ...asksRaw].map((l) => l.usd).filter((v) => v > 0);
-        const med = medianVal(allUsd) || 1;
-        const totUsd = allUsd.reduce((a, b) => a + b, 0) || 1;
-        const wallCut = Math.max(med * 2.3, totUsd * 0.065);
-
-        const nextPrev = new Map();
-        const activeWallKeys = new Set();
-
-        const decorate = (arr, side) =>
-          arr.map((l) => {
-            const key = `${side}:${l.px}`;
-            const oldUsd = prevUsdRef.current.get(key);
-            nextPrev.set(key, l.usd);
-            const flash =
-              oldUsd == null
-                ? prevUsdRef.current.size > 0
-                  ? 'new'
-                  : null
-                : l.usd > oldUsd * 1.03
-                ? 'up'
-                : l.usd < oldUsd * 0.97
-                ? 'down'
-                : null;
-            const isWall = l.usd >= wallCut;
-            let ageSec = 0;
-            if (isWall) {
-              activeWallKeys.add(key);
-              const seen = wallSeenRef.current.get(key);
-              if (seen) {
-                seen.lastAt = now;
-                ageSec = Math.max(0, Math.round((now - seen.firstAt) / 1000));
-              } else {
-                wallSeenRef.current.set(key, { firstAt: now, lastAt: now });
-              }
-            }
-            return {
-              ...l,
-              isWall,
-              mult: Math.round((l.usd / med) * 10) / 10,
-              zone: zoneOfBps(l.bps),
-              ageSec,
-              persistent: isWall && ageSec >= 20,
-              flash,
-            };
-          });
-
-        const bids = decorate(bidsRaw, 'B');
-        const asks = decorate(asksRaw, 'A');
-        prevUsdRef.current = nextPrev;
-        for (const [k, v] of wallSeenRef.current) {
-          if (!activeWallKeys.has(k) && now - v.lastAt > 8000) wallSeenRef.current.delete(k);
-        }
-
-        const spanBps = Math.round(Math.max(bids[bids.length - 1]?.bps || 0, asks[asks.length - 1]?.bps || 0) * 10) / 10;
-        const actualStep =
-          bids.length >= 2 ? Math.abs(bids[0].px - bids[1].px) : asks.length >= 2 ? Math.abs(asks[1].px - asks[0].px) : null;
-
-        setLiveBook({ bids, asks, mid, bb, ba, spreadBps, spanBps, actualStep, at: now });
-        setLastMsgAt(now);
-        setTicks((t) => t + 1);
+        rebuildBook(rawB, rawA, (rawB?.length || 0) <= 6);
       };
 
       ws.onclose = () => {
@@ -285,14 +360,18 @@ function useDirectHlBook(coin, stepSpec) {
     };
 
     connect();
+    tailTimer = window.setInterval(refreshDeepTail, 4000);
 
     return () => {
       dead = true;
       window.clearTimeout(retryTimer);
       window.clearInterval(pingTimer);
+      window.clearInterval(tailTimer);
       try {
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ method: 'unsubscribe', subscription: sub }));
+          ws.send(JSON.stringify({ method: 'unsubscribe', subscription: subBbo }));
+          ws.send(JSON.stringify({ method: 'unsubscribe', subscription: subFull }));
+          ws.send(JSON.stringify({ method: 'unsubscribe', subscription: subFast }));
         }
         ws?.close();
       } catch {}
@@ -494,6 +573,7 @@ export default function OrderbookView({ q = '' }) {
   const { data, status } = useOrderbook();
   const [selectedId, setSelectedId] = useState('xyz100');
   const [stepId, setStepId] = useState('s5'); // 's5' (1) | 's5m2' (2) | 's5m5' (5) | 's4' (10) | 's3' (100) | 'merged'
+  const [unit, setUnit] = useState('usd'); // 'usd' | 'sz'
   const [showFusion, setShowFusion] = useState(true);
   const [nowClock, setNowClock] = useState(() => Date.now());
 
@@ -518,7 +598,8 @@ export default function OrderbookView({ q = '' }) {
 
   const { liveBook, wsState, ticks, lastMsgAt } = useDirectHlBook(
     stepId === 'merged' ? null : sel?.coin,
-    stepId === 'merged' ? null : activeStepSpec
+    stepId === 'merged' ? null : activeStepSpec,
+    sel?.mid || sel?.px
   );
 
   if (!data || !sel) {
@@ -559,8 +640,8 @@ export default function OrderbookView({ q = '' }) {
     : stepId === 's4'
     ? sel.wide?.asks || sel.raw?.asks || []
     : sel.raw?.asks || [];
-  const activeMid = usingDirect ? liveBook.mid : sel.mid;
-  const activeSpreadBps = usingDirect ? liveBook.spreadBps : sel.spreadBps;
+  const activeMid = usingDirect && fin(liveBook.mid) ? liveBook.mid : sel.mid;
+  const activeSpreadBps = usingDirect && fin(liveBook.spreadBps) ? liveBook.spreadBps : sel.spreadBps;
   const activeMaxBps = usingDirect
     ? liveBook.spanBps || 10
     : stepId === 'merged'
@@ -589,7 +670,7 @@ export default function OrderbookView({ q = '' }) {
           }`}
           title={
             stepId !== 'merged'
-              ? `Tarayıcı doğrudan Hyperliquid WS (${sel.coin}) l2Book akışına bağlı · Toplam ${ticks} canlı güncelleme`
+              ? `Tarayıcı doğrudan Hyperliquid WS (${sel.coin}) 20 kademe + 500ms canlı akış · Toplam ${ticks} güncelleme`
               : 'Sunucu çift çözünürlüklü birleşik defter yayını'
           }
         >
@@ -634,7 +715,7 @@ export default function OrderbookView({ q = '' }) {
               type="button"
               className={`rd-fbtn ${stepId === opt.id ? 'active' : ''}`}
               onClick={() => setStepId(opt.id)}
-              title={`${sel.ticker} için ${opt.label} fiyat adımlı canlı Hyperliquid emir defteri`}
+              title={`${sel.ticker} için ${opt.label} fiyat adımlı 20 kademeli canlı Hyperliquid emir defteri`}
             >
               {opt.label}
             </button>
@@ -646,6 +727,15 @@ export default function OrderbookView({ q = '' }) {
             title="Ham + Geniş kademeleri tek derinlikte birleştir"
           >
             Birleşik
+          </button>
+        </div>
+
+        <div className="rd-fbtns" role="group" aria-label="Miktar birimi">
+          <button type="button" className={`rd-fbtn ${unit === 'usd' ? 'active' : ''}`} onClick={() => setUnit('usd')}>
+            $ USD
+          </button>
+          <button type="button" className={`rd-fbtn ${unit === 'sz' ? 'active' : ''}`} onClick={() => setUnit('sz')}>
+            {sel.ticker}
           </button>
         </div>
 
@@ -742,8 +832,15 @@ export default function OrderbookView({ q = '' }) {
             {/* Alış (Destek) Kademeleri */}
             <div className="ob-ladder-col">
               <div className="ob-lad-head up">
-                <span>ALIŞ KADEMELERİ · ADIM {activeStepLabel}</span>
-                <span>Toplam {fmtCompact(activeBids[activeBids.length - 1]?.cum || 0)}</span>
+                <span>
+                  ALIŞ KADEMELERİ · ADIM {activeStepLabel} ({activeBids.length})
+                </span>
+                <span>
+                  Toplam{' '}
+                  {unit === 'sz'
+                    ? `${fmtSz(activeBids[activeBids.length - 1]?.cumSz ?? activeBids.reduce((s, l) => s + (l.sz || 0), 0))} ${sel.ticker}`
+                    : fmtCompact(activeBids[activeBids.length - 1]?.cum || 0)}
+                </span>
               </div>
               <div className="ob-lad-scroll">
                 <table className="ob-lad-table">
@@ -751,7 +848,7 @@ export default function OrderbookView({ q = '' }) {
                     <tr>
                       <th>Mesafe</th>
                       <th>Fiyat</th>
-                      <th>Emir $</th>
+                      <th>{unit === 'sz' ? `Miktar (${sel.ticker})` : 'Emir $'}</th>
                       <th>Kümülatif</th>
                       <th style={{ textAlign: 'left' }}>Durum</th>
                     </tr>
@@ -768,9 +865,9 @@ export default function OrderbookView({ q = '' }) {
                         </td>
                         <td className="num ob-barcell">
                           <span className="ob-bgbar up" style={{ width: `${Math.min(100, (l.usd / maxBidUsd) * 100)}%` }} />
-                          <span>{fmtCompact(l.usd)}</span>
+                          <span>{unit === 'sz' ? fmtSz(l.sz) : fmtCompact(l.usd)}</span>
                         </td>
-                        <td className="num dim">{fmtCompact(l.cum)}</td>
+                        <td className="num dim">{unit === 'sz' ? fmtSz(l.cumSz ?? l.sz) : fmtCompact(l.cum)}</td>
                         <td style={{ textAlign: 'left' }}>
                           {l.isWall ? (
                             <span className={`rd-pill ${l.persistent ? 'up' : 'up2'}`} title={`Medyanın ${l.mult}× katı · ${l.ageSec} sn`}>
@@ -792,8 +889,15 @@ export default function OrderbookView({ q = '' }) {
             {/* Satış (Direnç) Kademeleri */}
             <div className="ob-ladder-col">
               <div className="ob-lad-head down">
-                <span>SATIŞ KADEMELERİ · ADIM {activeStepLabel}</span>
-                <span>Toplam {fmtCompact(activeAsks[activeAsks.length - 1]?.cum || 0)}</span>
+                <span>
+                  SATIŞ KADEMELERİ · ADIM {activeStepLabel} ({activeAsks.length})
+                </span>
+                <span>
+                  Toplam{' '}
+                  {unit === 'sz'
+                    ? `${fmtSz(activeAsks[activeAsks.length - 1]?.cumSz ?? activeAsks.reduce((s, l) => s + (l.sz || 0), 0))} ${sel.ticker}`
+                    : fmtCompact(activeAsks[activeAsks.length - 1]?.cum || 0)}
+                </span>
               </div>
               <div className="ob-lad-scroll">
                 <table className="ob-lad-table">
@@ -801,7 +905,7 @@ export default function OrderbookView({ q = '' }) {
                     <tr>
                       <th>Mesafe</th>
                       <th>Fiyat</th>
-                      <th>Emir $</th>
+                      <th>{unit === 'sz' ? `Miktar (${sel.ticker})` : 'Emir $'}</th>
                       <th>Kümülatif</th>
                       <th style={{ textAlign: 'left' }}>Durum</th>
                     </tr>
@@ -818,9 +922,9 @@ export default function OrderbookView({ q = '' }) {
                         </td>
                         <td className="num ob-barcell">
                           <span className="ob-bgbar down" style={{ width: `${Math.min(100, (l.usd / maxAskUsd) * 100)}%` }} />
-                          <span>{fmtCompact(l.usd)}</span>
+                          <span>{unit === 'sz' ? fmtSz(l.sz) : fmtCompact(l.usd)}</span>
                         </td>
-                        <td className="num dim">{fmtCompact(l.cum)}</td>
+                        <td className="num dim">{unit === 'sz' ? fmtSz(l.cumSz ?? l.sz) : fmtCompact(l.cum)}</td>
                         <td style={{ textAlign: 'left' }}>
                           {l.isWall ? (
                             <span className={`rd-pill ${l.persistent ? 'down' : 'down2'}`} title={`Medyanın ${l.mult}× katı · ${l.ageSec} sn`}>
