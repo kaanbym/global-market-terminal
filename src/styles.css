@@ -3393,3 +3393,57 @@ tr.ob-wall-row.down td {
     overflow-y: auto;
   }
 }
+
+/* ── XYZ100 ÇOKLU ZAMAN DİLİMİ DUVAR MATRİSİ (15DK–1G) ── */
+.xyz-tfw-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.xyz-tfw-head {
+  display: grid;
+  grid-template-columns: 44px 1fr 1fr 56px;
+  gap: 5px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--muted);
+  padding: 0 5px 2px;
+}
+.xyz-tfw-row {
+  display: grid;
+  grid-template-columns: 44px 1fr 1fr 56px;
+  gap: 5px;
+  align-items: center;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 5px;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.xyz-tfw-row:hover {
+  border-color: var(--accent);
+}
+.xyz-tfw-row.active {
+  background: var(--surface-2);
+  border-color: var(--accent);
+}
+.xyz-tfw-lbl {
+  color: var(--ticker);
+  font-size: 10px;
+}
+.xyz-tfw-cell {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+.xyz-tfw-cell small {
+  font-size: 9px;
+}
+.xyz-tfw-poc {
+  font-size: 10px;
+  text-align: right;
+}

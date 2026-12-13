@@ -102,8 +102,33 @@ function fmtHHMM(t) {
   });
 }
 
-// ───────────────────────── Canlı 1dk / 5dk Mum Grafiği (SVG) ─────────────────────────
-function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
+const TF_LIST = [
+  { id: 'm1', label: '1dk' },
+  { id: 'm5', label: '5dk' },
+  { id: 'm15', label: '15dk' },
+  { id: 'm30', label: '30dk' },
+  { id: 'm60', label: '60dk' },
+  { id: 'm120', label: '120dk' },
+  { id: 'm240', label: '240dk' },
+  { id: 'd1', label: '1G' },
+];
+
+function fmtBarTime(ts, tf) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (tf === 'd1') {
+    return d.toLocaleDateString('tr-TR', { timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit' });
+  }
+  if (tf === 'm120' || tf === 'm240') {
+    const dt = d.toLocaleDateString('tr-TR', { timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit' });
+    const tm = d.toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour: '2-digit', minute: '2-digit', hour12: false });
+    return `${dt} ${tm}`;
+  }
+  return fmtHHMM(ts);
+}
+
+// ───────────────────────── Canlı 1dk – 1G Mum Grafiği + Çoklu TF Duvarları (SVG) ─────────────────────────
+function CandleChart({ series, tf, vwap, currentPx, nearSup, nearRes, tfWall, showWalls }) {
   const [hoverIdx, setHoverIdx] = useState(null);
   const bars = series?.bars || [];
   const W = 640;
@@ -119,22 +144,33 @@ function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
   if (bars.length < 3) {
     return (
       <div className="xyz-chart-empty dim">
-        1dk / 5dk mum geçmişi yükleniyor...
+        {TF_LIST.find((x) => x.id === tf)?.label || tf} mum geçmişi yükleniyor...
       </div>
     );
   }
 
+  const isHigherTf = tf !== 'm1' && tf !== 'm5';
+  const activeBookRes = isHigherTf && tfWall?.bookRes ? tfWall.bookRes : nearRes;
+  const activeBookSup = isHigherTf && tfWall?.bookSup ? tfWall.bookSup : nearSup;
+  const structRes = isHigherTf ? tfWall?.structRes : null;
+  const structSup = isHigherTf ? tfWall?.structSup : null;
+  const pocPx = isHigherTf ? tfWall?.poc?.px : null;
+  const tfLabel = tfWall?.label || TF_LIST.find((x) => x.id === tf)?.label || '';
+
   let minP = Math.min(...bars.map((b) => b.l));
   let maxP = Math.max(...bars.map((b) => b.h));
-  if (fin(vwap) && Math.abs((vwap - currentPx) / currentPx) < 0.008) {
+  const maxRel = tf === 'd1' ? 0.12 : tf === 'm240' || tf === 'm120' ? 0.05 : tf === 'm60' || tf === 'm30' ? 0.025 : 0.01;
+  if (!isHigherTf && fin(vwap) && Math.abs((vwap - currentPx) / currentPx) < maxRel) {
     minP = Math.min(minP, vwap);
     maxP = Math.max(maxP, vwap);
   }
   if (showWalls) {
-    if (fin(nearSup?.px) && Math.abs((nearSup.px - currentPx) / currentPx) < 0.008) minP = Math.min(minP, nearSup.px);
-    if (fin(nearRes?.px) && Math.abs((nearRes.px - currentPx) / currentPx) < 0.008) maxP = Math.max(maxP, nearRes.px);
+    if (fin(activeBookSup?.px) && Math.abs((activeBookSup.px - currentPx) / currentPx) < maxRel) minP = Math.min(minP, activeBookSup.px);
+    if (fin(activeBookRes?.px) && Math.abs((activeBookRes.px - currentPx) / currentPx) < maxRel) maxP = Math.max(maxP, activeBookRes.px);
+    if (fin(structSup?.px) && Math.abs((structSup.px - currentPx) / currentPx) < maxRel) minP = Math.min(minP, structSup.px);
+    if (fin(structRes?.px) && Math.abs((structRes.px - currentPx) / currentPx) < maxRel) maxP = Math.max(maxP, structRes.px);
   }
-  const padSpan = (maxP - minP || currentPx * 0.001) * 0.08;
+  const padSpan = (maxP - minP || currentPx * 0.001) * 0.09;
   minP -= padSpan;
   maxP += padSpan;
   const spanP = maxP - minP || 1;
@@ -154,7 +190,7 @@ function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
 
   const e9Path = linePath('e9');
   const e21Path = linePath('e21');
-  const hb = hoverIdx != null ? bars[hoverIdx] : bars[bars.length - 1];
+  const hb = hoverIdx != null && bars[hoverIdx] ? bars[hoverIdx] : bars[bars.length - 1];
 
   const yTicks = [0, 0.33, 0.66, 1].map((f) => maxP - f * spanP);
   const xTicks = [0, Math.floor(bars.length * 0.25), Math.floor(bars.length * 0.5), Math.floor(bars.length * 0.75), bars.length - 1];
@@ -162,7 +198,7 @@ function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
   return (
     <div className="xyz-chart-box">
       <div className="xyz-chart-ohlc">
-        <span className="dim">{fmtHHMM(hb.t)}</span>
+        <span className="dim">{fmtBarTime(hb.t, tf)}</span>
         <span>
           A <b>{fmtPx(hb.o)}</b>
         </span>
@@ -205,8 +241,8 @@ function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
           );
         })}
 
-        {/* Gün İçi VWAP çizgisi */}
-        {fin(vwap) && vwap >= minP && vwap <= maxP ? (
+        {/* Gün İçi VWAP veya Yüksek TF Hacim POC çizgisi */}
+        {!isHigherTf && fin(vwap) && vwap >= minP && vwap <= maxP ? (
           <g>
             <line x1={padL} x2={padL + plotW} y1={yAt(vwap)} y2={yAt(vwap)} stroke="var(--accent)" strokeWidth="1.2" strokeDasharray="5 3" />
             <text x={padL + 6} y={yAt(vwap) + 10} fill="var(--accent)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
@@ -214,21 +250,47 @@ function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
             </text>
           </g>
         ) : null}
-
-        {/* Yakın Emir Defteri Duvarları */}
-        {showWalls && fin(nearRes?.px) && nearRes.px >= minP && nearRes.px <= maxP ? (
+        {showWalls && isHigherTf && fin(pocPx) && pocPx >= minP && pocPx <= maxP ? (
           <g>
-            <line x1={padL} x2={padL + plotW} y1={yAt(nearRes.px)} y2={yAt(nearRes.px)} stroke="var(--down)" strokeWidth="1" strokeDasharray="3 2" />
-            <text x={padL + plotW - 4} y={yAt(nearRes.px) - 3} textAnchor="end" fill="var(--down)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
-              DİRENÇ DUVARI {fmtPx(nearRes.px)} ({fmtCompact(nearRes.usd)})
+            <line x1={padL} x2={padL + plotW} y1={yAt(pocPx)} y2={yAt(pocPx)} stroke="var(--accent)" strokeWidth="1.1" strokeDasharray="4 3" />
+            <text x={padL + 6} y={yAt(pocPx) - 3} fill="var(--accent)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+              {tfLabel.toUpperCase()} POC {fmtPx(pocPx)}
             </text>
           </g>
         ) : null}
-        {showWalls && fin(nearSup?.px) && nearSup.px >= minP && nearSup.px <= maxP ? (
+
+        {/* Yapısal TF Duvarları (15dk–1G) */}
+        {showWalls && fin(structRes?.px) && structRes.px >= minP && structRes.px <= maxP && (!activeBookRes || Math.abs(structRes.px - activeBookRes.px) > spanP * 0.04) ? (
           <g>
-            <line x1={padL} x2={padL + plotW} y1={yAt(nearSup.px)} y2={yAt(nearSup.px)} stroke="var(--up)" strokeWidth="1" strokeDasharray="3 2" />
-            <text x={padL + plotW - 4} y={yAt(nearSup.px) + 9} textAnchor="end" fill="var(--up)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
-              DESTEK DUVARI {fmtPx(nearSup.px)} ({fmtCompact(nearSup.usd)})
+            <line x1={padL} x2={padL + plotW} y1={yAt(structRes.px)} y2={yAt(structRes.px)} stroke="var(--down)" strokeOpacity="0.55" strokeWidth="1" strokeDasharray="6 3" />
+            <text x={padL + 6} y={yAt(structRes.px) + 9} fill="var(--down)" fillOpacity="0.85" fontSize="8" fontWeight="700" fontFamily="var(--font-mono)">
+              {tfLabel.toUpperCase()} YAPI DİRENÇ {fmtPx(structRes.px)}
+            </text>
+          </g>
+        ) : null}
+        {showWalls && fin(structSup?.px) && structSup.px >= minP && structSup.px <= maxP && (!activeBookSup || Math.abs(structSup.px - activeBookSup.px) > spanP * 0.04) ? (
+          <g>
+            <line x1={padL} x2={padL + plotW} y1={yAt(structSup.px)} y2={yAt(structSup.px)} stroke="var(--up)" strokeOpacity="0.55" strokeWidth="1" strokeDasharray="6 3" />
+            <text x={padL + 6} y={yAt(structSup.px) - 3} fill="var(--up)" fillOpacity="0.85" fontSize="8" fontWeight="700" fontFamily="var(--font-mono)">
+              {tfLabel.toUpperCase()} YAPI DESTEK {fmtPx(structSup.px)}
+            </text>
+          </g>
+        ) : null}
+
+        {/* Canlı Emir Defteri Duvarları */}
+        {showWalls && fin(activeBookRes?.px) && activeBookRes.px >= minP && activeBookRes.px <= maxP ? (
+          <g>
+            <line x1={padL} x2={padL + plotW} y1={yAt(activeBookRes.px)} y2={yAt(activeBookRes.px)} stroke="var(--down)" strokeWidth="1.15" strokeDasharray="3 2" />
+            <text x={padL + plotW - 4} y={yAt(activeBookRes.px) - 3} textAnchor="end" fill="var(--down)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+              DİRENÇ DUVARI {fmtPx(activeBookRes.px)} ({fmtCompact(activeBookRes.usd)})
+            </text>
+          </g>
+        ) : null}
+        {showWalls && fin(activeBookSup?.px) && activeBookSup.px >= minP && activeBookSup.px <= maxP ? (
+          <g>
+            <line x1={padL} x2={padL + plotW} y1={yAt(activeBookSup.px)} y2={yAt(activeBookSup.px)} stroke="var(--up)" strokeWidth="1.15" strokeDasharray="3 2" />
+            <text x={padL + plotW - 4} y={yAt(activeBookSup.px) + 9} textAnchor="end" fill="var(--up)" fontSize="8.5" fontWeight="700" fontFamily="var(--font-mono)">
+              DESTEK DUVARI {fmtPx(activeBookSup.px)} ({fmtCompact(activeBookSup.usd)})
             </text>
           </g>
         ) : null}
@@ -290,7 +352,7 @@ function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
         {/* Zaman ekseni */}
         {xTicks.map((idx, k) => (
           <text key={k} x={xAt(idx)} y={H - 5} textAnchor="middle" fill="var(--muted)" fontSize="9" fontFamily="var(--font-mono)">
-            {fmtHHMM(bars[idx]?.t)}
+            {fmtBarTime(bars[idx]?.t, tf)}
           </text>
         ))}
       </svg>
@@ -301,20 +363,23 @@ function CandleChart({ series, vwap, currentPx, nearSup, nearRes, showWalls }) {
 // ───────────────────────── EKRAN: ★ XYZ100 (NASDAQ 100) ÖZEL KOKPİTİ ─────────────────────────
 export default function Xyz100View() {
   const { data, status } = useXyz100();
-  const [tf, setTf] = useState('m1'); // 'm1' | 'm5'
+  const [tf, setTf] = useState('m1'); // 'm1' | 'm5' | 'm15' | 'm30' | 'm60' | 'm120' | 'm240' | 'd1'
   const [showWalls, setShowWalls] = useState(true);
+  const [levelsTab, setLevelsTab] = useState('tf'); // 'tf' (15dk–1G Duvarlar) | 'live' (Anlık Seviyeler)
 
   if (!data || !data.horizons) {
     return (
       <p className="loading">
         {status === 'error'
           ? 'XYZ100 canlı motoruna ulaşılamadı.'
-          : 'XYZ100 (Nasdaq 100) canlı 1dk/5dk mumları ve çok-ufuklu öngörü motoru bağlanıyor...'}
+          : 'XYZ100 (Nasdaq 100) canlı mumları ve çok-ufuklu öngörü motoru bağlanıyor...'}
       </p>
     );
   }
 
-  const activeSeries = tf === 'm1' ? data.candles.m1 : data.candles.m5;
+  const activeSeries = data.candles?.[tf] || data.candles?.m1;
+  const tfWalls = data.tfWalls || [];
+  const activeTfWall = tfWalls.find((w) => w.id === tf) || null;
   const horizons = [data.horizons.h5, data.horizons.h15, data.horizons.h60];
   const { intraday, constituents, macro, orderbook } = data;
 
@@ -412,17 +477,22 @@ export default function Xyz100View() {
 
       {/* SATIR 2: 3 SÜTUNLU ANALİZ ALANI (1dk/5dk Mumlar | Bileşenler & Makro | Gün İçi Tez & Kritik Seviyeler) */}
       <div className="xyz-main">
-        {/* SOL SÜTUN: Canlı 1dk / 5dk Mum Grafiği + Mum Anatomisi & Formasyonlar */}
+        {/* SOL SÜTUN: Canlı 1dk – 1G Mum Grafiği + Mum Anatomisi & Formasyonlar */}
         <section className="xyz-col xyz-candle-col">
           <div className="xyz-col-head">
-            <span>CANLI MUM ANALİZİ (1DK & 5DK)</span>
+            <span>CANLI MUM & DUVARLAR</span>
             <div className="rd-fbtns" role="group" aria-label="Mum zaman dilimi">
-              <button type="button" className={`rd-fbtn ${tf === 'm1' ? 'active' : ''}`} onClick={() => setTf('m1')}>
-                1dk Mumlar ({data.candles.m1.score > 0 ? `+${data.candles.m1.score}` : data.candles.m1.score})
-              </button>
-              <button type="button" className={`rd-fbtn ${tf === 'm5' ? 'active' : ''}`} onClick={() => setTf('m5')}>
-                5dk Mumlar ({data.candles.m5.score > 0 ? `+${data.candles.m5.score}` : data.candles.m5.score})
-              </button>
+              {TF_LIST.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`rd-fbtn ${tf === item.id ? 'active' : ''}`}
+                  onClick={() => setTf(item.id)}
+                  title={`${item.label} mumları ve duvarları`}
+                >
+                  {item.label}
+                </button>
+              ))}
               <button type="button" className={`rd-fbtn ${showWalls ? 'active' : ''}`} onClick={() => setShowWalls((v) => !v)}>
                 Duvarlar
               </button>
@@ -431,56 +501,66 @@ export default function Xyz100View() {
 
           <CandleChart
             series={activeSeries}
+            tf={tf}
             vwap={intraday.vwap}
             currentPx={data.px}
             nearSup={orderbook?.support?.nearWall || orderbook?.support?.topWall}
             nearRes={orderbook?.resistance?.nearWall || orderbook?.resistance?.topWall}
+            tfWall={activeTfWall}
             showWalls={showWalls}
           />
 
-          {/* 1dk ve 5dk Teknik & Formasyon Karşılaştırması */}
+          {/* Seçili Zaman Dilimi + 5dk / Duvar Teknik Karşılaştırması */}
           <div className="xyz-cmeta-grid">
-            {[
-              ['1DK MUM DETAYI', data.candles.m1],
-              ['5DK MUM DETAYI', data.candles.m5],
-            ].map(([lbl, s]) => (
-              <div key={lbl} className="xyz-cmeta-card">
-                <div className="xyz-cmeta-h">
-                  <b>{lbl}</b>
-                  <span className={`rd-pill ${s.trendTone}`}>{s.trend}</span>
-                </div>
-                <div className="xyz-cmeta-stats">
-                  <span>
-                    RSI14 <b className={s.rsi14 >= 70 ? 'down' : s.rsi14 <= 30 ? 'up' : ''}>{s.rsi14 ?? '—'}</b>
-                  </span>
-                  <span>
-                    ATR <b>{s.atr ?? '—'} pt</b> <small className="dim">({s.atrBps ?? '—'}bp)</small>
-                  </span>
-                  <span>
-                    Hacim <b className={s.volRatio >= 1.6 ? 'up' : ''}>{s.volRatio ? `${s.volRatio}×` : '—'}</b>
-                  </span>
-                </div>
-                {s.lastBar ? (
-                  <div className="xyz-cmeta-wick dim">
-                    Son mum: Gövde <b>%{s.lastBar.bodyPct}</b> · Üst fitil <b>%{s.lastBar.upperWickPct}</b> · Alt fitil{' '}
-                    <b>%{s.lastBar.lowerWickPct}</b>
+            {(tf === 'm1' || tf === 'm5'
+              ? [
+                  ['1DK MUM DETAYI', data.candles.m1],
+                  ['5DK MUM DETAYI', data.candles.m5],
+                ]
+              : [
+                  [`${(TF_LIST.find((x) => x.id === tf)?.label || tf).toUpperCase()} MUM DETAYI`, activeSeries],
+                  ['5DK MUM DETAYI', data.candles.m5],
+                ]
+            ).map(([lbl, s]) =>
+              s ? (
+                <div key={lbl} className="xyz-cmeta-card">
+                  <div className="xyz-cmeta-h">
+                    <b>{lbl}</b>
+                    <span className={`rd-pill ${s.trendTone}`}>{s.trend}</span>
                   </div>
-                ) : null}
-                <div className="evo-flags">
-                  {s.patterns.length ? (
-                    s.patterns.map((p) => (
-                      <span key={p.label} className={`rd-pill ${p.tone}`}>
-                        {p.label}
-                      </span>
-                    ))
-                  ) : (
-                    <span className="dim" style={{ fontSize: 10 }}>
-                      Belirgin ekstrem formasyon yok · normal akış
+                  <div className="xyz-cmeta-stats">
+                    <span>
+                      RSI14 <b className={s.rsi14 >= 70 ? 'down' : s.rsi14 <= 30 ? 'up' : ''}>{s.rsi14 ?? '—'}</b>
                     </span>
-                  )}
+                    <span>
+                      ATR <b>{s.atr ?? '—'} pt</b> <small className="dim">({s.atrBps ?? '—'}bp)</small>
+                    </span>
+                    <span>
+                      Hacim <b className={s.volRatio >= 1.6 ? 'up' : ''}>{s.volRatio ? `${s.volRatio}×` : '—'}</b>
+                    </span>
+                  </div>
+                  {s.lastBar ? (
+                    <div className="xyz-cmeta-wick dim">
+                      Son mum: Gövde <b>%{s.lastBar.bodyPct}</b> · Üst fitil <b>%{s.lastBar.upperWickPct}</b> · Alt fitil{' '}
+                      <b>%{s.lastBar.lowerWickPct}</b>
+                    </div>
+                  ) : null}
+                  <div className="evo-flags">
+                    {s.patterns?.length ? (
+                      s.patterns.map((p) => (
+                        <span key={p.label} className={`rd-pill ${p.tone}`}>
+                          {p.label}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="dim" style={{ fontSize: 10 }}>
+                        Belirgin ekstrem formasyon yok · normal akış
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              ) : null
+            )}
           </div>
         </section>
 
@@ -568,7 +648,7 @@ export default function Xyz100View() {
           </div>
         </section>
 
-        {/* SAĞ SÜTUN: Gün İçi Tez · Kritik Seviyeler · Defter & İptal Koşulu */}
+        {/* SAĞ SÜTUN: Gün İçi Tez · Çoklu TF Duvarları (15dk–1G) & Kritik Seviyeler · Defter */}
         <aside className="xyz-col xyz-thesis-col">
           <div className="evo-card evo-verdict-card">
             <div className="evo-card-t">
@@ -581,25 +661,79 @@ export default function Xyz100View() {
             </div>
           </div>
 
-          {/* Kritik Seviyeler Merdiveni */}
+          {/* Çoklu Zaman Dilimi Duvarları (15dk–1G) + Anlık Kritik Seviyeler */}
           <div className="evo-card xyz-levels-card">
             <div className="evo-card-t">
-              <span>KRİTİK FİYAT SEVİYELERİ (DUVAR + VWAP + GÜN)</span>
-              <span className="dim">Uzaklık</span>
+              <span>{levelsTab === 'tf' ? 'DUVARLAR (15DK – 1 GÜN)' : 'KRİTİK SEVİYELER (ANLIK)'}</span>
+              <div className="rd-fbtns" role="group" aria-label="Seviye görünümü">
+                <button
+                  type="button"
+                  className={`rd-fbtn ${levelsTab === 'tf' ? 'active' : ''}`}
+                  onClick={() => setLevelsTab('tf')}
+                >
+                  15dk–1G
+                </button>
+                <button
+                  type="button"
+                  className={`rd-fbtn ${levelsTab === 'live' ? 'active' : ''}`}
+                  onClick={() => setLevelsTab('live')}
+                >
+                  Anlık
+                </button>
+              </div>
             </div>
-            <div className="xyz-levels">
-              {intraday.levels.map((l, idx) => (
-                <div key={`${l.label}-${idx}`} className={`xyz-lvl ${l.current ? 'current' : ''}`}>
-                  <span className={l.tone === 'accent' ? 'rd-warn' : l.tone?.startsWith('up') ? 'up' : l.tone?.startsWith('down') ? 'down' : 'rd-warn'}>
-                    {l.label}
-                  </span>
-                  <b>{fmtPx(l.px)}</b>
-                  <span className={`num ${l.current ? 'dim' : sgnCls(l.bps, 0.5)}`}>
-                    {l.current ? 'ANLIK' : `${fmtBps(l.bps)}bp`}
-                  </span>
+
+            {levelsTab === 'tf' && tfWalls.length ? (
+              <div className="xyz-tfw-wrap">
+                <div className="xyz-tfw-head">
+                  <span>TF</span>
+                  <span className="up">Destek Duvarı</span>
+                  <span className="down">Direnç Duvarı</span>
+                  <span>POC</span>
                 </div>
-              ))}
-            </div>
+                {tfWalls.map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    className={`xyz-tfw-row ${tf === w.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setTf(w.id);
+                      setShowWalls(true);
+                    }}
+                    title={`${w.label} grafiğini ve duvarlarını aç${w.structSup ? ` · Yapı Destek: ${fmtPx(w.structSup.px)}` : ''}${w.structRes ? ` · Yapı Direnç: ${fmtPx(w.structRes.px)}` : ''}`}
+                  >
+                    <b className="xyz-tfw-lbl">{w.label}</b>
+                    <span className="xyz-tfw-cell up">
+                      <b>{w.support ? fmtPx(w.support.px) : '—'}</b>
+                      <small className="dim">
+                        {w.support?.usd ? fmtCompact(w.support.usd) : w.support ? `${fmtBps(w.support.bps, 0)}bp` : ''}
+                      </small>
+                    </span>
+                    <span className="xyz-tfw-cell down">
+                      <b>{w.resistance ? fmtPx(w.resistance.px) : '—'}</b>
+                      <small className="dim">
+                        {w.resistance?.usd ? fmtCompact(w.resistance.usd) : w.resistance ? `${fmtBps(w.resistance.bps, 0)}bp` : ''}
+                      </small>
+                    </span>
+                    <span className="xyz-tfw-poc dim">{w.poc ? fmtPx(w.poc.px) : '—'}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="xyz-levels">
+                {intraday.levels.map((l, idx) => (
+                  <div key={`${l.label}-${idx}`} className={`xyz-lvl ${l.current ? 'current' : ''}`}>
+                    <span className={l.tone === 'accent' ? 'rd-warn' : l.tone?.startsWith('up') ? 'up' : l.tone?.startsWith('down') ? 'down' : 'rd-warn'}>
+                      {l.label}
+                    </span>
+                    <b>{fmtPx(l.px)}</b>
+                    <span className={`num ${l.current ? 'dim' : sgnCls(l.bps, 0.5)}`}>
+                      {l.current ? 'ANLIK' : `${fmtBps(l.bps)}bp`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* XYZ100 Emir Defteri & Pozisyon Özet Kartı */}

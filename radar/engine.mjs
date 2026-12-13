@@ -156,6 +156,7 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       book: null,
       bookRaw: null,
       bookWide: null,
+      bookMega: null,
       wallSeen: new Map(),
       imbEma: null,
       imbAt: 0,
@@ -163,6 +164,9 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       candles: [],
       ohlc1m: [],
       ohlc5mDay: [],
+      ohlc15m: [],
+      ohlc1h: [],
+      ohlc1d: [],
       fund24: null,
       sig: null,
       reg15: { code: null, n: 0, announced: null },
@@ -708,10 +712,74 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       } catch (err) {
         log.error('[radar] xyz100 5m mum:', err.message);
       }
+      await refreshXyzHigherTfs();
+      await refreshXyzMegaBook();
     }
     seedFromSnapshots();
     for (const m of byId.values()) m.sig = null;
     tick();
+  }
+
+  function parseOhlcRows(rows) {
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .map((r) => {
+        const o = num(r.o);
+        const h = num(r.h);
+        const l = num(r.l);
+        const c = num(r.c);
+        const v = (num(r.v) || 0) * (c || 0);
+        return { t: Number(r.t), o, h, l, c, v: Math.round(v) };
+      })
+      .filter((b) => fin(b.o) && fin(b.h) && fin(b.l) && fin(b.c))
+      .sort((a, b) => a.t - b.t);
+  }
+
+  async function refreshXyzHigherTfs() {
+    const xyz = byId.get('xyz100');
+    if (!xyz) return;
+    const end = Date.now();
+    const specs = [
+      ['15m', end - 4 * 24 * 3600_000, 'ohlc15m'],
+      ['1h', end - 14 * 24 * 3600_000, 'ohlc1h'],
+      ['1d', end - 60 * 24 * 3600_000, 'ohlc1d'],
+    ];
+    for (const [interval, startTime, prop] of specs) {
+      try {
+        const rows = await hlInfo({
+          type: 'candleSnapshot',
+          req: { coin: xyz.spec.coin, interval, startTime, endTime: end },
+        });
+        const parsed = parseOhlcRows(rows);
+        if (parsed.length) xyz[prop] = parsed;
+      } catch (err) {
+        log.error(`[radar] xyz100 ${interval} mum:`, err.message);
+      }
+      await sleep(220);
+    }
+  }
+
+  async function refreshXyzMegaBook() {
+    const xyz = byId.get('xyz100');
+    if (!xyz) return;
+    try {
+      const data = await hlInfo({ type: 'l2Book', coin: xyz.spec.coin, nSigFigs: 3 });
+      const rawB = data?.levels?.[0];
+      const rawA = data?.levels?.[1];
+      if (!Array.isArray(rawB) || !Array.isArray(rawA) || !rawB.length || !rawA.length) return;
+      const mid = xyz.ctx?.mark ?? (num(rawB[0].px) + num(rawA[0].px)) / 2;
+      if (!fin(mid) || mid <= 0) return;
+      const bids = parseSideLevels(rawB, mid, true);
+      const asks = parseSideLevels(rawA, mid, false);
+      const allUsd = [...bids, ...asks].map((l) => l.usd).filter((v) => v > 0);
+      const med = median(allUsd) || 1;
+      const totUsd = allUsd.reduce((a, b) => a + b, 0) || 1;
+      const wallCut = Math.max(med * 2.0, totUsd * 0.06);
+      const tag = (arr) => arr.map((l) => ({ ...l, isWall: l.usd >= wallCut, mult: round(l.usd / med, 1) }));
+      xyz.bookMega = { mid, bids: tag(bids), asks: tag(asks), at: Date.now() };
+    } catch {
+      /* keep previous mega book */
+    }
   }
 
   async function refreshFunding() {
@@ -2508,6 +2576,114 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     const c1m = analyzeCandleSeries(bars1m, vwap);
     const c5m = analyzeCandleSeries(bars5mAll, vwap);
 
+    // 15dk · 30dk · 60dk · 120dk · 240dk · 1G mum agregasyonu + canlı fiyatla son bar güncelleme
+    const aggregateTfBars = (srcBars, bucketMs) => {
+      if (!Array.isArray(srcBars) || !srcBars.length) return [];
+      const map = new Map();
+      for (const b of srcBars) {
+        const k = Math.floor(b.t / bucketMs) * bucketMs;
+        const cur = map.get(k);
+        if (!cur) {
+          map.set(k, { t: k, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v || 0 });
+        } else {
+          if (b.h > cur.h) cur.h = b.h;
+          if (b.l < cur.l) cur.l = b.l;
+          cur.c = b.c;
+          cur.v += b.v || 0;
+        }
+      }
+      const arr = [...map.values()].sort((a, b) => a.t - b.t);
+      if (fin(px) && arr.length) {
+        const curBucket = Math.floor(now / bucketMs) * bucketMs;
+        const last = arr[arr.length - 1];
+        if (last.t === curBucket) {
+          if (px > last.h) last.h = px;
+          if (px < last.l) last.l = px;
+          last.c = px;
+        } else if (curBucket > last.t) {
+          arr.push({ t: curBucket, o: last.c, h: Math.max(last.c, px), l: Math.min(last.c, px), c: px, v: 0 });
+        }
+      }
+      return arr;
+    };
+
+    const bars15m = aggregateTfBars(xyz.ohlc15m?.length ? xyz.ohlc15m : bars5mAll, 15 * 60_000);
+    const bars30m = aggregateTfBars(bars15m, 30 * 60_000);
+    const bars60m = aggregateTfBars(xyz.ohlc1h?.length ? xyz.ohlc1h : bars15m, 60 * 60_000);
+    const bars120m = aggregateTfBars(bars60m, 120 * 60_000);
+    const bars240m = aggregateTfBars(bars60m, 240 * 60_000);
+    const bars1d = aggregateTfBars(xyz.ohlc1d?.length ? xyz.ohlc1d : bars60m, 24 * 3600_000);
+
+    const c15m = analyzeCandleSeries(bars15m, vwap);
+    const c30m = analyzeCandleSeries(bars30m, vwap);
+    const c60m = analyzeCandleSeries(bars60m, vwap);
+    const c120m = analyzeCandleSeries(bars120m, vwap);
+    const c240m = analyzeCandleSeries(bars240m, vwap);
+    const c1d = analyzeCandleSeries(bars1d, vwap);
+
+    // Çoklu zaman dilimi duvar motoru (15dk · 30dk · 60dk · 120dk · 240dk · 1G):
+    // Her zaman diliminin kendi yapısal High/Low + Hacim POC duvarı + o menzildeki canlı emir defteri duvarı
+    const rawBids = ob?.raw?.bids || [];
+    const rawAsks = ob?.raw?.asks || [];
+    const wideBids = ob?.wide?.bids || [];
+    const wideAsks = ob?.wide?.asks || [];
+    const megaBids = xyz.bookMega?.bids || [];
+    const megaAsks = xyz.bookMega?.asks || [];
+
+    const pickBookWall = (levels, isBid, minBps, maxBps) => {
+      if (!levels?.length || !fin(px) || px <= 0) return null;
+      const inBand = levels.filter((l) => {
+        const bps = isBid ? ((px - l.px) / px) * 1e4 : ((l.px - px) / px) * 1e4;
+        return bps >= minBps && bps <= maxBps;
+      });
+      if (!inBand.length) return null;
+      const best = inBand.reduce((a1, b1) => (b1.usd > a1.usd ? b1 : a1), inBand[0]);
+      const bps = round(((best.px - px) / px) * 1e4, 1);
+      return { px: round(best.px, 1), usd: Math.round(best.usd), bps, isWall: Boolean(best.isWall) };
+    };
+
+    const computeTfWall = (id, label, bars, lookbackBars, bookPoolBids, bookPoolAsks, minBps, maxBps) => {
+      const slice = (bars || []).slice(-lookbackBars);
+      let high = null;
+      let low = null;
+      let poc = null;
+      let maxV = -1;
+      for (const b of slice) {
+        if (high == null || b.h > high) high = b.h;
+        if (low == null || b.l < low) low = b.l;
+        if ((b.v || 0) > maxV) {
+          maxV = b.v || 0;
+          poc = (b.h + b.l + b.c) / 3;
+        }
+      }
+      const bookSup = pickBookWall(bookPoolBids, true, minBps, maxBps);
+      const bookRes = pickBookWall(bookPoolAsks, false, minBps, maxBps);
+      const structSup = fin(low) ? { px: round(low, 1), bps: round(((low - px) / px) * 1e4, 1) } : null;
+      const structRes = fin(high) ? { px: round(high, 1), bps: round(((high - px) / px) * 1e4, 1) } : null;
+      const pocObj = fin(poc) ? { px: round(poc, 1), bps: round(((poc - px) / px) * 1e4, 1) } : null;
+      // Birincil duvar: o zaman diliminin menzilinde canlı defter duvarı varsa defter, yoksa yapısal seviye
+      const support = bookSup
+        ? { ...bookSup, src: 'Defter', structPx: structSup?.px ?? null }
+        : structSup
+        ? { ...structSup, usd: null, src: 'Yapı', structPx: structSup.px }
+        : null;
+      const resistance = bookRes
+        ? { ...bookRes, src: 'Defter', structPx: structRes?.px ?? null }
+        : structRes
+        ? { ...structRes, usd: null, src: 'Yapı', structPx: structRes.px }
+        : null;
+      return { id, label, support, resistance, bookSup, bookRes, structSup, structRes, poc: pocObj };
+    };
+
+    const tfWalls = [
+      computeTfWall('m15', '15dk', bars15m, 16, [...rawBids, ...wideBids], [...rawAsks, ...wideAsks], 1, 25),
+      computeTfWall('m30', '30dk', bars30m, 16, [...wideBids, ...rawBids], [...wideAsks, ...rawAsks], 5, 45),
+      computeTfWall('m60', '60dk', bars60m, 24, [...wideBids, ...megaBids], [...wideAsks, ...megaAsks], 12, 95),
+      computeTfWall('m120', '120dk', bars120m, 18, [...megaBids, ...wideBids], [...megaAsks, ...wideAsks], 25, 190),
+      computeTfWall('m240', '240dk', bars240m, 18, megaBids, megaAsks, 45, 360),
+      computeTfWall('d1', '1 Gün', bars1d, 14, megaBids, megaAsks, 90, 780),
+    ];
+
     // Ağırlıklı Nasdaq-100 Bileşenleri (Mag-7 + Yarı İletkenler)
     const constituents = [];
     let wSum5 = 0;
@@ -2817,7 +2993,14 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
       candles: {
         m1: c1m,
         m5: c5m,
+        m15: c15m,
+        m30: c30m,
+        m60: c60m,
+        m120: c120m,
+        m240: c240m,
+        d1: c1d,
       },
+      tfWalls,
       horizons: { h5, h15, h60 },
       constituents: {
         items: constituents,
@@ -2873,6 +3056,8 @@ export function createRadar({ dataDir, markets = RADAR_MARKETS, seedSnapshots = 
     setInterval(tick, SAMPLE_MS);
     setInterval(refreshCtxRest, 30_000);
     setInterval(persist, PERSIST_MS);
+    setInterval(() => refreshXyzHigherTfs().catch(() => {}), 5 * 60_000);
+    setInterval(() => refreshXyzMegaBook().catch(() => {}), 20_000);
     warmCandles().then(() => {
       for (const m of byId.values()) m.sig = null;
       tick();
