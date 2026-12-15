@@ -1089,23 +1089,23 @@ function startEngine() {
 
   timers.push(
     window.setInterval(() => {
-      if (dead) return;
-      const interval = wsLive ? 45_000 : 3_000;
+      if (dead || document.hidden) return;
+      const interval = wsLive ? 60_000 : 4_000;
       if (Date.now() - lastRestAt >= interval) pollHlRest();
-    }, 1_500)
+    }, 2_000)
   );
 
-  // Live poll Group 3 (Classic Spot & Futures) every 5s
+  // Live poll Group 3 (Classic Spot & Futures) every 12s (paused when tab is hidden)
   timers.push(
     window.setInterval(() => {
-      if (!dead) pollClassicSpot();
-    }, 5_000)
+      if (!dead && !document.hidden) pollClassicSpot();
+    }, 12_000)
   );
 
   // Record 1-minute snapshots & sync server snapshots
   timers.push(
     window.setInterval(() => {
-      if (!dead && state.ready) {
+      if (!dead && !document.hidden && state.ready) {
         recordLocalSnapshots();
         mergeServerSnapshots();
       }
@@ -1115,7 +1115,7 @@ function startEngine() {
   // Refresh candles & funding history every 5 min from server bootstrap cache
   timers.push(
     window.setInterval(() => {
-      if (!dead && state.ready) {
+      if (!dead && !document.hidden && state.ready) {
         applyServerBootstrap();
       }
     }, 300_000)

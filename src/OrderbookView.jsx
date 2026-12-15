@@ -1,85 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fmtPx, fmtPct, fmtCompact, fmtClock } from './format.js';
 import MarketLogo from './MarketLogo.jsx';
+import { createLiveStreamStore } from './sseClient.js';
 
-// ───────────────────────── paylaşılan canlı emir defteri deposu ─────────────────────────
-let obState = { data: null, status: 'connecting' };
-const obSubs = new Set();
-let obStarted = false;
-
-function notifyOb() {
-  for (const fn of obSubs) fn();
-}
-
-function ensureObStarted() {
-  if (obStarted || typeof window === 'undefined') return;
-  obStarted = true;
-  let es = null;
-  let lastPushAt = 0;
-
-  const fetchOnce = async () => {
-    try {
-      const r = await fetch('/api/orderbook', { cache: 'no-store' });
-      if (!r.ok) throw new Error(String(r.status));
-      const j = await r.json();
-      obState = {
-        data: j,
-        status: Date.now() - lastPushAt < 3500 ? 'live' : 'polling',
-      };
-      notifyOb();
-    } catch {
-      if (!obState.data) {
-        obState = { ...obState, status: 'error' };
-        notifyOb();
-      }
-    }
-  };
-
-  const openStream = () => {
-    if (typeof EventSource === 'undefined' || es) return;
-    try {
-      const stream = new EventSource('/api/orderbook/stream');
-      es = stream;
-      stream.onmessage = (e) => {
-        try {
-          const j = JSON.parse(e.data);
-          lastPushAt = Date.now();
-          obState = { data: j, status: 'live' };
-          notifyOb();
-        } catch {
-          /* ignore */
-        }
-      };
-      stream.onerror = () => {
-        if (stream.readyState === 2) {
-          stream.close();
-          if (es === stream) es = null;
-        }
-      };
-    } catch {
-      es = null;
-    }
-  };
-
-  fetchOnce();
-  openStream();
-  window.setInterval(() => {
-    if (Date.now() - lastPushAt > 3500) {
-      fetchOnce();
-      if (!es) openStream();
-    }
-  }, 2000);
-}
+// ───────────────────────── paylaşılan canlı emir defteri deposu (sekme görünürlüğüne duyarlı) ─────────────────────────
+const obStore = createLiveStreamStore({
+  fetchUrl: '/api/orderbook',
+  streamUrl: '/api/orderbook/stream',
+  fallbackMs: 12_000,
+});
 
 function useOrderbook() {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    ensureObStarted();
-    const fn = () => setTick((t) => t + 1);
-    obSubs.add(fn);
-    return () => obSubs.delete(fn);
-  }, []);
-  return obState;
+  return obStore.useStream(true);
 }
 
 // ───────────────────────── Direkt Hyperliquid WS (0ms sunucu gecikmesi + seçilebilir adım) ─────────────────────────

@@ -760,7 +760,6 @@ function TerminalApp({ auth, onLogout, onOpenAdmin, onTabChange }) {
   useStoreTick();
   const now = useClock();
   const st = getState();
-  const radar = useRadar();
 
   const [theme, setTheme] = useState(() => {
     const raw = readPref('mt-theme', 'terminal');
@@ -772,6 +771,9 @@ function TerminalApp({ auth, onLogout, onOpenAdmin, onTabChange }) {
     const raw = readPref('mt-layout', 'radar');
     return LAYOUTS.some((l) => l.id === raw) ? raw : 'radar';
   });
+  const needsRadar =
+    layout === 'radar' || layout === 'evolution' || layout === 'overview' || layout === 'alerts';
+  const radar = useRadar(needsRadar);
   const [wideMode, setWideMode] = useState(() => readPref('mt-wide', '1') === '1');
   const [grid, setGrid] = useState(() => readPref('mt-grid', '1') !== '0');
   const [filter, setFilter] = useState('');

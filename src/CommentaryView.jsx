@@ -1,79 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fmtPx, fmtPct, fmtCompact } from './format.js';
+import { createLiveStreamStore } from './sseClient.js';
 
-// ───────────────────────── paylaşılan canlı yorum deposu ─────────────────────────
-let cmState = { data: null, status: 'connecting' };
-const cmSubs = new Set();
-let cmStarted = false;
-
-function notifyCm() {
-  for (const fn of cmSubs) fn();
-}
-
-function ensureCmStarted() {
-  if (cmStarted || typeof window === 'undefined') return;
-  cmStarted = true;
-  let es = null;
-  let lastPushAt = 0;
-
-  const fetchOnce = async () => {
-    try {
-      const r = await fetch('/api/commentary', { cache: 'no-store' });
-      if (!r.ok) throw new Error(String(r.status));
-      const j = await r.json();
-      cmState = { data: j, status: Date.now() - lastPushAt < 10_000 ? 'live' : 'polling' };
-      notifyCm();
-    } catch {
-      if (!cmState.data) {
-        cmState = { ...cmState, status: 'error' };
-        notifyCm();
-      }
-    }
-  };
-
-  const openStream = () => {
-    if (typeof EventSource === 'undefined' || es) return;
-    try {
-      const stream = new EventSource('/api/commentary/stream');
-      es = stream;
-      stream.onmessage = (e) => {
-        try {
-          const j = JSON.parse(e.data);
-          lastPushAt = Date.now();
-          cmState = { data: j, status: 'live' };
-          notifyCm();
-        } catch {}
-      };
-      stream.onerror = () => {
-        if (stream.readyState === 2) {
-          stream.close();
-          if (es === stream) es = null;
-        }
-      };
-    } catch {
-      es = null;
-    }
-  };
-
-  fetchOnce();
-  openStream();
-  window.setInterval(() => {
-    if (Date.now() - lastPushAt > 12_000) {
-      fetchOnce();
-      if (!es) openStream();
-    }
-  }, 6000);
-}
+// ───────────────────────── paylaşılan canlı yorum deposu (sekme görünürlüğüne duyarlı) ─────────────────────────
+const cmStore = createLiveStreamStore({
+  fetchUrl: '/api/commentary',
+  streamUrl: '/api/commentary/stream',
+  fallbackMs: 20_000,
+});
 
 function useCommentary() {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    ensureCmStarted();
-    const fn = () => setTick((t) => t + 1);
-    cmSubs.add(fn);
-    return () => cmSubs.delete(fn);
-  }, []);
-  return cmState;
+  return cmStore.useStream(true);
 }
 
 const fin = (x) => typeof x === 'number' && Number.isFinite(x);
@@ -174,12 +111,11 @@ export default function CommentaryView() {
       });
       if (r.ok) {
         const j = await r.json();
-        cmState = { data: j, status: 'live' };
         if (fin(j?.intervalMin)) {
           lastServerIntervalRef.current = j.intervalMin;
           setIntervalInput(String(j.intervalMin));
         }
-        notifyCm();
+        cmStore.setData(j, 'live');
       }
     } finally {
       setCfgBusy(false);
@@ -200,8 +136,7 @@ export default function CommentaryView() {
       const r = await fetch('/api/commentary/now', { method: 'POST', credentials: 'same-origin' });
       if (r.ok) {
         const j = await r.json();
-        cmState = { data: j, status: 'live' };
-        notifyCm();
+        cmStore.setData(j, 'live');
       }
     } finally {
       setBusy(false);

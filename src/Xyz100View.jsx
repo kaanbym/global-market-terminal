@@ -1,86 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { fmtPx, fmtPct, fmtCompact } from './format.js';
 import MarketLogo from './MarketLogo.jsx';
+import { createLiveStreamStore } from './sseClient.js';
 
-// ───────────────────────── paylaşılan canlı XYZ100 veri deposu ─────────────────────────
-let xyzState = { data: null, status: 'connecting' };
-const xyzSubs = new Set();
-let xyzStarted = false;
-
-function notifyXyz() {
-  for (const fn of xyzSubs) fn();
-}
-
-function ensureXyzStarted() {
-  if (xyzStarted || typeof window === 'undefined') return;
-  xyzStarted = true;
-  let es = null;
-  let lastPushAt = 0;
-
-  const fetchOnce = async () => {
-    try {
-      const r = await fetch('/api/xyz100', { cache: 'no-store' });
-      if (!r.ok) throw new Error(String(r.status));
-      const j = await r.json();
-      if (j && !j.loading) {
-        xyzState = { data: j, status: Date.now() - lastPushAt < 3500 ? 'live' : 'polling' };
-        notifyXyz();
-      }
-    } catch {
-      if (!xyzState.data) {
-        xyzState = { ...xyzState, status: 'error' };
-        notifyXyz();
-      }
-    }
-  };
-
-  const openStream = () => {
-    if (typeof EventSource === 'undefined' || es) return;
-    try {
-      const stream = new EventSource('/api/xyz100/stream');
-      es = stream;
-      stream.onmessage = (e) => {
-        try {
-          const j = JSON.parse(e.data);
-          if (j && !j.loading) {
-            lastPushAt = Date.now();
-            xyzState = { data: j, status: 'live' };
-            notifyXyz();
-          }
-        } catch {
-          /* ignore */
-        }
-      };
-      stream.onerror = () => {
-        if (stream.readyState === 2) {
-          stream.close();
-          if (es === stream) es = null;
-        }
-      };
-    } catch {
-      es = null;
-    }
-  };
-
-  fetchOnce();
-  openStream();
-  window.setInterval(() => {
-    if (Date.now() - lastPushAt > 3500) {
-      fetchOnce();
-      if (!es) openStream();
-    }
-  }, 2000);
-}
+// ───────────────────────── paylaşılan canlı XYZ100 veri deposu (sekme görünürlüğüne duyarlı) ─────────────────────────
+const xyzStore = createLiveStreamStore({
+  fetchUrl: '/api/xyz100',
+  streamUrl: '/api/xyz100/stream',
+  fallbackMs: 12_000,
+});
 
 function useXyz100() {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    ensureXyzStarted();
-    const fn = () => setTick((t) => t + 1);
-    xyzSubs.add(fn);
-    return () => xyzSubs.delete(fn);
-  }, []);
-  return xyzState;
+  return xyzStore.useStream(true);
 }
 
 // ───────────────────────── yardımcılar ─────────────────────────

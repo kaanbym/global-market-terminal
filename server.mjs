@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { createRadar } from './radar/engine.mjs';
 import { buildCommentaryEntry, polishWithGeminiIfConfigured } from './radar/commentary.mjs';
@@ -207,27 +208,142 @@ const orderbookClients = new Set();
 const xyzClients = new Set();
 const commentaryClients = new Set();
 
+// ── Bant Genişliği Optimizasyonu: Gzip HTTP & Gzip SSE Yardımcıları ──
+function acceptsGzip(req) {
+  return /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+}
+
+function sendCompressed(req, res, status, contentType, body, extraHeaders = {}) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  const headers = {
+    'Content-Type': contentType,
+    'Cache-Control': 'no-store',
+    Vary: 'Accept-Encoding',
+    ...extraHeaders,
+  };
+  if (buf.length > 512 && acceptsGzip(req)) {
+    const gz = zlib.gzipSync(buf, { level: 6 });
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = gz.length;
+    res.writeHead(status, headers);
+    res.end(gz);
+    return;
+  }
+  headers['Content-Length'] = buf.length;
+  res.writeHead(status, headers);
+  res.end(buf);
+}
+
+function createSseClient(req, res, clientSet, sid) {
+  const useGzip = acceptsGzip(req);
+  const headers = {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-store',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+    Vary: 'Accept-Encoding',
+  };
+  if (useGzip) headers['Content-Encoding'] = 'gzip';
+  res.writeHead(200, headers);
+
+  let gz = null;
+  if (useGzip) {
+    gz = zlib.createGzip({ level: 5 });
+    gz.pipe(res);
+    gz.on('error', () => {});
+  }
+
+  let closed = false;
+  const client = {
+    send(chunk) {
+      if (closed || res.destroyed || res.writableEnded) return false;
+      try {
+        if (gz) {
+          gz.write(chunk);
+          gz.flush(zlib.constants.Z_SYNC_FLUSH);
+        } else {
+          res.write(chunk);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      clientSet.delete(client);
+      unreg();
+      try {
+        if (gz) gz.end();
+        else res.end();
+      } catch {}
+    },
+    isClosed() {
+      return closed || res.destroyed || res.writableEnded;
+    },
+  };
+
+  clientSet.add(client);
+  const unreg = registerSse(sid, client);
+  const cleanup = () => {
+    closed = true;
+    clientSet.delete(client);
+    unreg();
+    if (gz) {
+      try {
+        gz.destroy();
+      } catch {}
+    }
+  };
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+  return client;
+}
+
+function broadcastSet(clientSet, payloadObj) {
+  if (clientSet.size === 0) return;
+  const msg = `data: ${JSON.stringify(payloadObj)}\n\n`;
+  for (const c of Array.from(clientSet)) {
+    if (c.isClosed() || !c.send(msg)) {
+      clientSet.delete(c);
+    }
+  }
+}
+
+function orderbookSlim() {
+  const snap = radar.orderbookSnapshot();
+  if (!snap?.markets) return snap;
+  return {
+    ...snap,
+    // raw/wide kademeler aktif sembolde doğrudan tarayıcı Hyperliquid WS'ten akıyor (0 Render trafiği)
+    markets: snap.markets.map(({ raw, wide, ...rest }) => rest),
+  };
+}
+
 // ── Erişim Kontrolü, Online Takibi ve Sessiz Kesinti (Stealth Cut) ──
-const sseBySid = new Map(); // sid -> Set<res>
-function registerSse(sid, res) {
+const sseBySid = new Map(); // sid -> Set<client>
+function registerSse(sid, client) {
   if (!sid) return () => {};
   let set = sseBySid.get(sid);
   if (!set) {
     set = new Set();
     sseBySid.set(sid, set);
   }
-  set.add(res);
+  set.add(client);
   return () => {
-    set.delete(res);
+    set.delete(client);
     if (set.size === 0) sseBySid.delete(sid);
   };
 }
 function kickSseForSid(sid) {
   const set = sseBySid.get(sid);
   if (!set) return;
-  for (const r of Array.from(set)) {
+  for (const c of Array.from(set)) {
     try {
-      r.end();
+      if (typeof c.close === 'function') c.close();
+      else c.end();
     } catch {}
   }
   sseBySid.delete(sid);
@@ -335,19 +451,7 @@ function commentaryPayload() {
 }
 
 function broadcastCommentary() {
-  if (commentaryClients.size === 0) return;
-  const msg = `data: ${JSON.stringify(commentaryPayload())}\n\n`;
-  for (const res of commentaryClients) {
-    if (res.destroyed || res.writableEnded) {
-      commentaryClients.delete(res);
-      continue;
-    }
-    try {
-      res.write(msg);
-    } catch {
-      commentaryClients.delete(res);
-    }
-  }
+  broadcastSet(commentaryClients, commentaryPayload());
 }
 
 function scheduleNextCommentary(delayMs = commentaryIntervalMin * 60_000) {
@@ -423,58 +527,28 @@ setInterval(() => {
   }
 }, 30_000);
 
-// Canlı nabız (pulse) güncellemesi: yorum sekmesi açıkken her 4 sn
+// Canlı nabız (pulse) güncellemesi: yorum sekmesi açıkken her 10 sn (yeni yorum üretilince anında düşer)
 setInterval(() => {
   if (commentaryClients.size > 0) broadcastCommentary();
-}, 4000);
+}, 10_000);
 
+// XYZ100 canlı kokpit akışı: her 2.5 sn (gzip SSE)
 setInterval(() => {
-  if (radarClients.size > 0) {
-    const msg = `data: ${JSON.stringify(radar.snapshot())}\n\n`;
-    for (const res of radarClients) {
-      if (res.destroyed || res.writableEnded) {
-        radarClients.delete(res);
-        continue;
-      }
-      try {
-        res.write(msg);
-      } catch {
-        radarClients.delete(res);
-      }
-    }
-  }
-  if (orderbookClients.size > 0) {
-    const msg = `data: ${JSON.stringify(radar.orderbookSnapshot())}\n\n`;
-    for (const res of orderbookClients) {
-      if (res.destroyed || res.writableEnded) {
-        orderbookClients.delete(res);
-        continue;
-      }
-      try {
-        res.write(msg);
-      } catch {
-        orderbookClients.delete(res);
-      }
-    }
-  }
   if (xyzClients.size > 0) {
     const snap = radar.xyz100Snapshot();
-    if (snap) {
-      const msg = `data: ${JSON.stringify(snap)}\n\n`;
-      for (const res of xyzClients) {
-        if (res.destroyed || res.writableEnded) {
-          xyzClients.delete(res);
-          continue;
-        }
-        try {
-          res.write(msg);
-        } catch {
-          xyzClients.delete(res);
-        }
-      }
-    }
+    if (snap) broadcastSet(xyzClients, snap);
   }
-}, 1000);
+}, 2500);
+
+// Radar & Emir Defteri tarayıcı akışı: her 3 sn (gzip SSE; aktif defter kademesi doğrudan tarayıcı HL WS'ten akar)
+setInterval(() => {
+  if (radarClients.size > 0) {
+    broadcastSet(radarClients, radar.snapshot());
+  }
+  if (orderbookClients.size > 0) {
+    broadcastSet(orderbookClients, orderbookSlim());
+  }
+}, 3000);
 
 function closedLabelFor(marketTimeMs) {
   if (!marketTimeMs) return 'Piyasa Kapalı';
@@ -863,8 +937,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/bootstrap') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(
+    sendCompressed(
+      req,
+      res,
+      200,
+      'application/json; charset=utf-8',
       JSON.stringify({
         updatedAt: bootWarmAt || Date.now(),
         ctxByDex: bootCtxByDex,
@@ -892,8 +969,7 @@ const server = http.createServer(async (req, res) => {
         if (!cachedMeta || now - cachedMeta.at >= 8_000) {
           const text = JSON.stringify(bootCtxByDex[parsed.dex ?? '']);
           hlProxyCache.set(cacheKey, { at: now, text });
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-          res.end(text);
+          sendCompressed(req, res, 200, 'application/json; charset=utf-8', text);
           return;
         }
       }
@@ -906,8 +982,7 @@ const server = http.createServer(async (req, res) => {
           : 3_000;
       const cached = hlProxyCache.get(cacheKey);
       if (cached && now - cached.at < ttl) {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(cached.text);
+        sendCompressed(req, res, 200, 'application/json; charset=utf-8', cached.text);
         return;
       }
 
@@ -943,18 +1018,12 @@ const server = http.createServer(async (req, res) => {
 
       const out = await pending;
       if (out.status === 429 && cached) {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(cached.text);
+        sendCompressed(req, res, 200, 'application/json; charset=utf-8', cached.text);
         return;
       }
-      res.writeHead(out.status, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-      });
-      res.end(out.text);
+      sendCompressed(req, res, out.status, 'application/json; charset=utf-8', out.text);
     } catch (err) {
-      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendCompressed(req, res, 502, 'application/json; charset=utf-8', JSON.stringify({ error: err.message }));
     }
     return;
   }
@@ -962,91 +1031,44 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/spot') {
     try {
       const payload = await getClassicSpot();
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(payload));
+      sendCompressed(req, res, 200, 'application/json; charset=utf-8', JSON.stringify(payload));
     } catch (err) {
-      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendCompressed(req, res, 502, 'application/json; charset=utf-8', JSON.stringify({ error: err.message }));
     }
     return;
   }
 
   if (url.pathname === '/api/radar') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(radar.snapshot()));
+    sendCompressed(req, res, 200, 'application/json; charset=utf-8', JSON.stringify(radar.snapshot()));
     return;
   }
 
   if (url.pathname === '/api/radar/stream') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-    res.write(`retry: 3000\ndata: ${JSON.stringify(radar.snapshot())}\n\n`);
-    radarClients.add(res);
-    const unreg = registerSse(authSession?.sid, res);
-    const cleanup = () => {
-      radarClients.delete(res);
-      unreg();
-    };
-    req.on('close', cleanup);
-    res.on('close', cleanup);
-    res.on('error', cleanup);
+    const client = createSseClient(req, res, radarClients, authSession?.sid);
+    client.send(`retry: 4000\ndata: ${JSON.stringify(radar.snapshot())}\n\n`);
     return;
   }
 
   if (url.pathname === '/api/orderbook') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(radar.orderbookSnapshot()));
+    sendCompressed(req, res, 200, 'application/json; charset=utf-8', JSON.stringify(orderbookSlim()));
     return;
   }
 
   if (url.pathname === '/api/orderbook/stream') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-    res.write(`retry: 3000\ndata: ${JSON.stringify(radar.orderbookSnapshot())}\n\n`);
-    orderbookClients.add(res);
-    const unreg = registerSse(authSession?.sid, res);
-    const cleanup = () => {
-      orderbookClients.delete(res);
-      unreg();
-    };
-    req.on('close', cleanup);
-    res.on('close', cleanup);
-    res.on('error', cleanup);
+    const client = createSseClient(req, res, orderbookClients, authSession?.sid);
+    client.send(`retry: 4000\ndata: ${JSON.stringify(orderbookSlim())}\n\n`);
     return;
   }
 
   if (url.pathname === '/api/xyz100') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(radar.xyz100Snapshot() || { loading: true }));
+    sendCompressed(req, res, 200, 'application/json; charset=utf-8', JSON.stringify(radar.xyz100Snapshot() || { loading: true }));
     return;
   }
 
   if (url.pathname === '/api/xyz100/stream') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
+    const client = createSseClient(req, res, xyzClients, authSession?.sid);
     const snap = radar.xyz100Snapshot();
-    if (snap) res.write(`retry: 3000\ndata: ${JSON.stringify(snap)}\n\n`);
-    xyzClients.add(res);
-    const unreg = registerSse(authSession?.sid, res);
-    const cleanup = () => {
-      xyzClients.delete(res);
-      unreg();
-    };
-    req.on('close', cleanup);
-    res.on('close', cleanup);
-    res.on('error', cleanup);
+    if (snap) client.send(`retry: 4000\ndata: ${JSON.stringify(snap)}\n\n`);
     return;
   }
 
@@ -1054,8 +1076,7 @@ const server = http.createServer(async (req, res) => {
     if (commentaryItems.length === 0 && commentaryEnabled) {
       await generateCommentary('periodic').catch(() => {});
     }
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(commentaryPayload()));
+    sendCompressed(req, res, 200, 'application/json; charset=utf-8', JSON.stringify(commentaryPayload()));
     return;
   }
 
@@ -1087,11 +1108,9 @@ const server = http.createServer(async (req, res) => {
         }
         broadcastCommentary();
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(commentaryPayload()));
+      sendCompressed(req, res, 200, 'application/json; charset=utf-8', JSON.stringify(commentaryPayload()));
     } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Geçersiz yorum ayarı.' }));
+      sendCompressed(req, res, 400, 'application/json; charset=utf-8', JSON.stringify({ error: 'Geçersiz yorum ayarı.' }));
     }
     return;
   }
@@ -1102,41 +1121,25 @@ const server = http.createServer(async (req, res) => {
       lastManualCommentaryAt = now;
       await generateCommentary('manual', 'Manuel anlık yorum').catch(() => {});
     }
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(commentaryPayload()));
+    sendCompressed(req, res, 200, 'application/json; charset=utf-8', JSON.stringify(commentaryPayload()));
     return;
   }
 
   if (url.pathname === '/api/commentary/stream') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
     if (commentaryItems.length === 0 && commentaryEnabled) {
       await generateCommentary('periodic').catch(() => {});
     }
-    res.write(`retry: 3000\ndata: ${JSON.stringify(commentaryPayload())}\n\n`);
-    commentaryClients.add(res);
-    const unreg = registerSse(authSession?.sid, res);
-    const cleanup = () => {
-      commentaryClients.delete(res);
-      unreg();
-    };
-    req.on('close', cleanup);
-    res.on('close', cleanup);
-    res.on('error', cleanup);
+    const client = createSseClient(req, res, commentaryClients, authSession?.sid);
+    client.send(`retry: 5000\ndata: ${JSON.stringify(commentaryPayload())}\n\n`);
     return;
   }
 
   if (url.pathname === '/api/snapshots') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ updatedAt: Date.now(), history: snapHistory }));
+    sendCompressed(req, res, 200, 'application/json; charset=utf-8', JSON.stringify({ updatedAt: Date.now(), history: snapHistory }));
     return;
   }
 
-  // Static files from dist/
+  // Static files from dist/ (gzip + immutable cache for hashed /assets/*)
   let filePath = path.join(DIST_DIR, url.pathname === '/' ? 'index.html' : url.pathname);
   if (!filePath.startsWith(DIST_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
     filePath = path.join(DIST_DIR, 'index.html');
@@ -1147,7 +1150,14 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   const ext = path.extname(filePath);
-  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  const contentType = MIME[ext] || 'application/octet-stream';
+  const isHashedAsset = url.pathname.startsWith('/assets/');
+  const cacheHeader = isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache';
+  if (ext === '.js' || ext === '.css' || ext === '.html' || ext === '.svg' || ext === '.json') {
+    sendCompressed(req, res, 200, contentType, fs.readFileSync(filePath), { 'Cache-Control': cacheHeader });
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': cacheHeader });
   fs.createReadStream(filePath).pipe(res);
 });
 

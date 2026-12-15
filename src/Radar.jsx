@@ -1,85 +1,17 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { fmtPx, fmtPct, fmtCompact, fmtClock } from './format.js';
 import MarketLogo from './MarketLogo.jsx';
+import { createLiveStreamStore } from './sseClient.js';
 
-// ───────────────────────── paylaşılan canlı veri deposu ─────────────────────────
-let radarState = { data: null, status: 'connecting' };
-const radarSubs = new Set();
-let radarStarted = false;
+// ───────────────────────── paylaşılan canlı veri deposu (sekme görünürlüğüne duyarlı) ─────────────────────────
+const radarStore = createLiveStreamStore({
+  fetchUrl: '/api/radar',
+  streamUrl: '/api/radar/stream',
+  fallbackMs: 12_000,
+});
 
-function notifyRadar() {
-  for (const fn of radarSubs) fn();
-}
-
-function ensureRadarStarted() {
-  if (radarStarted || typeof window === 'undefined') return;
-  radarStarted = true;
-  let es = null;
-  let lastPushAt = 0;
-
-  const fetchOnce = async () => {
-    try {
-      const r = await fetch('/api/radar', { cache: 'no-store' });
-      if (!r.ok) throw new Error(String(r.status));
-      const j = await r.json();
-      radarState = {
-        data: j,
-        status: Date.now() - lastPushAt < 3500 ? 'live' : 'polling',
-      };
-      notifyRadar();
-    } catch {
-      if (!radarState.data) {
-        radarState = { ...radarState, status: 'error' };
-        notifyRadar();
-      }
-    }
-  };
-
-  const openStream = () => {
-    if (typeof EventSource === 'undefined' || es) return;
-    try {
-      const stream = new EventSource('/api/radar/stream');
-      es = stream;
-      stream.onmessage = (e) => {
-        try {
-          const j = JSON.parse(e.data);
-          lastPushAt = Date.now();
-          radarState = { data: j, status: 'live' };
-          notifyRadar();
-        } catch {
-          /* ignore */
-        }
-      };
-      stream.onerror = () => {
-        if (stream.readyState === 2) {
-          stream.close();
-          if (es === stream) es = null;
-        }
-      };
-    } catch {
-      es = null;
-    }
-  };
-
-  fetchOnce();
-  openStream();
-  window.setInterval(() => {
-    if (Date.now() - lastPushAt > 3500) {
-      fetchOnce();
-      if (!es) openStream();
-    }
-  }, 2000);
-}
-
-export function useRadar() {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    ensureRadarStarted();
-    const fn = () => setTick((t) => t + 1);
-    radarSubs.add(fn);
-    return () => radarSubs.delete(fn);
-  }, []);
-  return radarState;
+export function useRadar(enabled = true) {
+  return radarStore.useStream(enabled);
 }
 
 // ───────────────────────── küçük bileşenler ─────────────────────────
